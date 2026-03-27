@@ -58,6 +58,14 @@ public class Database {
                         updated_at TEXT DEFAULT (datetime('now','localtime'))
                     )
                     """);
+            stmt.execute("""
+                    CREATE TABLE IF NOT EXISTS account_cookies (
+                        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username  TEXT NOT NULL UNIQUE,
+                        cookies   TEXT NOT NULL,
+                        saved_at  TEXT DEFAULT (datetime('now','localtime'))
+                    )
+                    """);
         } catch (SQLException e) {
             System.err.println("[DB] テーブル作成エラー: " + e.getMessage());
         }
@@ -265,6 +273,63 @@ public class Database {
         }
         return result;
     }
+
+    // ===================== account_cookies テーブル =====================
+
+    /** アカウントのCookieを保存（UPSERT） */
+    public void saveCookies(String username, String cookiesJson) {
+        String sql = "INSERT OR REPLACE INTO account_cookies(username, cookies, saved_at) VALUES(?,?,datetime('now','localtime'))";
+        try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, username);
+            ps.setString(2, cookiesJson);
+            ps.executeUpdate();
+            System.out.println("[DB] Cookie保存: @" + username);
+        } catch (SQLException e) {
+            System.err.println("[DB] Cookie保存エラー: " + e.getMessage());
+        }
+    }
+
+    /** アカウントのCookieを読み込む（存在しない場合は null） */
+    public String loadCookies(String username) {
+        String sql = "SELECT cookies FROM account_cookies WHERE username=?";
+        try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, username);
+            ResultSet rs = ps.executeQuery();
+            if (rs.next()) return rs.getString("cookies");
+        } catch (SQLException e) {
+            System.err.println("[DB] Cookie読込エラー: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /** アカウントのCookieを削除 */
+    public boolean deleteCookies(String username) {
+        String sql = "DELETE FROM account_cookies WHERE username=?";
+        try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, username);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("[DB] Cookie削除エラー: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** 保存済みアカウント一覧を返す */
+    public List<AccountRecord> listAccounts() {
+        String sql = "SELECT username, saved_at FROM account_cookies ORDER BY saved_at DESC";
+        List<AccountRecord> list = new ArrayList<>();
+        try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                list.add(new AccountRecord(rs.getString("username"), rs.getString("saved_at")));
+            }
+        } catch (SQLException e) {
+            System.err.println("[DB] アカウント一覧取得エラー: " + e.getMessage());
+        }
+        return list;
+    }
+
+    public record AccountRecord(String username, String savedAt) {}
 
     private Connection connect() throws SQLException {
         return DriverManager.getConnection(DB_URL);

@@ -21,7 +21,11 @@ public class ConversationSession {
         BATCH_WAITING_INTERVAL,  // ③ 投稿間隔待ち
         BATCH_WAITING_DELETE,    // ④ 削除時間待ち
         BATCH_WAITING_CONTENT,   // ⑤ 投稿内容待ち（複数行）
-        BATCH_CONFIRMING         // ⑥ 確認待ち
+        BATCH_CONFIRMING,        // ⑥ 確認待ち
+
+        // ---- アカウントログインウィザード ----
+        LOGIN_WAITING_PASSWORD,  // パスワード待ち
+        LOGIN_WAITING_2FA        // 2FA認証コード待ち
     }
 
     public State state = State.IDLE;
@@ -30,6 +34,9 @@ public class ConversationSession {
     public LocalTime scheduledTime;
     public int deleteAfterMinutes;
     public String tweetContent;
+
+    // ---- ログイン用フィールド ----
+    public String loginUsername;
 
     // ---- 一括スケジュール用フィールド ----
     public LocalTime batchStartTime;
@@ -44,6 +51,7 @@ public class ConversationSession {
         scheduledTime = null;
         deleteAfterMinutes = 0;
         tweetContent = null;
+        loginUsername = null;
         batchStartTime = null;
         batchEndTime = null;
         batchIntervalMinutes = 0;
@@ -95,6 +103,9 @@ public class ConversationSession {
                     .map(s -> Base64.getEncoder().encodeToString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
                     .collect(Collectors.joining(","))
                 : "";
+        String lu = loginUsername != null
+                ? Base64.getEncoder().encodeToString(loginUsername.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                : "";
         return String.join("|",
                 state.name(),
                 scheduledTime != null ? scheduledTime.toString() : "",
@@ -105,7 +116,8 @@ public class ConversationSession {
                 String.valueOf(batchIntervalMinutes),
                 String.valueOf(pendingIntervalMinutes),
                 String.valueOf(batchDeleteAfterMinutes),
-                bc);
+                bc,
+                lu);
     }
 
     /**
@@ -132,6 +144,9 @@ public class ConversationSession {
                 s.batchContents = Arrays.stream(parts[9].split(","))
                         .map(encoded -> new String(Base64.getDecoder().decode(encoded), java.nio.charset.StandardCharsets.UTF_8))
                         .collect(Collectors.toList());
+            }
+            if (parts.length > 10 && !parts[10].isEmpty()) {
+                s.loginUsername = new String(Base64.getDecoder().decode(parts[10]), java.nio.charset.StandardCharsets.UTF_8);
             }
         } catch (Exception e) {
             System.err.println("[Session] deserialize 失敗 (" + e.getMessage() + ") → 新規セッションで続行");

@@ -13,7 +13,10 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * X.com のツイート投稿・削除を自動化する
@@ -242,6 +245,168 @@ public class TwitterBot {
 
         log("シャドウBAN チェック完了 — suspended=" + suspended + " searchVisible=" + searchVisible);
         return new ShadowBanResult(false, searchVisible);
+    }
+
+    // ===================== Cookie 管理 =====================
+
+    public enum LoginResult { SUCCESS, NEEDS_2FA, FAILED }
+
+    /**
+     * 現在のブラウザセッションのCookieをJSON文字列として取得する
+     */
+    public String getCookiesJson() {
+        driver.get("https://x.com");
+        Set<Cookie> cookies = driver.manage().getCookies();
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (Cookie c : cookies) {
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("{\"name\":\"").append(escapeJson(c.getName())).append("\"")
+              .append(",\"value\":\"").append(escapeJson(c.getValue())).append("\"")
+              .append(",\"domain\":\"").append(escapeJson(c.getDomain() != null ? c.getDomain() : ".x.com")).append("\"")
+              .append(",\"path\":\"").append(escapeJson(c.getPath() != null ? c.getPath() : "/")).append("\"")
+              .append(",\"secure\":").append(c.isSecure())
+              .append(",\"httpOnly\":").append(c.isHttpOnly())
+              .append("}");
+        }
+        sb.append("]");
+        log("Cookie取得: " + cookies.size() + " 件");
+        return sb.toString();
+    }
+
+    /**
+     * JSON文字列からCookieを復元し、ブラウザに適用する
+     * 切り替え後にhttps://x.com/homeへ遷移してセッションを確立する
+     */
+    public void applyCookies(String cookiesJson) throws Exception {
+        log("Cookie適用開始...");
+        driver.get("https://x.com");
+        Thread.sleep(2000);
+        driver.manage().deleteAllCookies();
+        List<Cookie> cookies = parseCookiesJson(cookiesJson);
+        for (Cookie c : cookies) {
+            try {
+                driver.manage().addCookie(c);
+            } catch (Exception e) {
+                log("Cookie追加スキップ: " + c.getName() + " - " + e.getMessage());
+            }
+        }
+        driver.navigate().refresh();
+        Thread.sleep(2000);
+        log("Cookie適用完了: " + cookies.size() + " 件");
+    }
+
+    /**
+     * X.comへのログインを自動実行する
+     * @return ログイン結果（SUCCESS / NEEDS_2FA / FAILED）
+     */
+    public LoginResult loginAccount(String twitterUsername, String password) throws Exception {
+        ensureAlive();
+        log("ログイン開始: @" + twitterUsername);
+        driver.get("https://x.com/i/flow/login");
+        Thread.sleep(3000);
+
+        // ユーザー名入力
+        WebElement usernameInput = wait.until(ExpectedConditions.elementToBeClickable(
+                By.cssSelector("input[autocomplete='username']")));
+        usernameInput.clear();
+        usernameInput.sendKeys(twitterUsername);
+        humanDelay();
+
+        // 「次へ」ボタン
+        WebElement nextBtn = wait.until(ExpectedConditions.elementToBeClickable(
+                By.xpath("//*[@role='button'][.//span[text()='次へ' or text()='Next']]")));
+        nextBtn.click();
+        Thread.sleep(2500);
+
+        // パスワード入力
+        WebElement passwordInput = wait.until(ExpectedConditions.elementToBeClickable(
+                By.cssSelector("input[type='password']")));
+        passwordInput.sendKeys(password);
+        humanDelay();
+
+        // 「ログイン」ボタン
+        WebElement loginBtn = wait.until(ExpectedConditions.elementToBeClickable(
+                By.xpath("//*[@role='button'][.//span[text()='ログイン' or text()='Log in']]")));
+        loginBtn.click();
+        Thread.sleep(4000);
+
+        String url = driver.getCurrentUrl();
+        log("ログイン後URL: " + url);
+
+        if (url.contains("/home")) return LoginResult.SUCCESS;
+
+        String src = driver.getPageSource();
+        if (src.contains("verification code") || src.contains("認証コード")
+                || src.contains("challenge") || url.contains("challenge")) {
+            return LoginResult.NEEDS_2FA;
+        }
+        return LoginResult.FAILED;
+    }
+
+    /**
+     * 2FA（認証コード）を入力してログインを完了する
+     */
+    public LoginResult submit2FA(String code) throws Exception {
+        WebElement codeInput = wait.until(ExpectedConditions.elementToBeClickable(
+                By.cssSelector("input[data-testid='ocfEnterTextTextInput']")));
+        codeInput.clear();
+        codeInput.sendKeys(code);
+        humanDelay();
+
+        WebElement nextBtn = wait.until(ExpectedConditions.elementToBeClickable(
+                By.cssSelector("[data-testid='ocfEnterTextNextButton']")));
+        nextBtn.click();
+        Thread.sleep(3000);
+
+        String url = driver.getCurrentUrl();
+        log("2FA後URL: " + url);
+        return url.contains("/home") ? LoginResult.SUCCESS : LoginResult.FAILED;
+    }
+
+    // ===================== Cookie JSON パーサ =====================
+
+    private List<Cookie> parseCookiesJson(String json) {
+        List<Cookie> result = new ArrayList<>();
+        int pos = 0;
+        while (true) {
+            int objStart = json.indexOf('{', pos);
+            if (objStart < 0) break;
+            int objEnd = json.indexOf('}', objStart);
+            if (objEnd < 0) break;
+            String obj = json.substring(objStart + 1, objEnd);
+
+            String name     = extractJsonString(obj, "name");
+            String value    = extractJsonString(obj, "value");
+            String domain   = extractJsonString(obj, "domain");
+            String path     = extractJsonString(obj, "path");
+
+            if (name != null && value != null) {
+                Cookie.Builder builder = new Cookie.Builder(name, value);
+                if (domain != null && !domain.isEmpty()) builder.domain(domain);
+                if (path   != null && !path.isEmpty())   builder.path(path);
+                result.add(builder.build());
+            }
+            pos = objEnd + 1;
+        }
+        return result;
+    }
+
+    private String extractJsonString(String obj, String key) {
+        String search = "\"" + key + "\":\"";
+        int start = obj.indexOf(search);
+        if (start < 0) return null;
+        start += search.length();
+        int end = obj.indexOf('"', start);
+        if (end < 0) return null;
+        return obj.substring(start, end).replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+
+    private String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
     }
 
     public void close() {

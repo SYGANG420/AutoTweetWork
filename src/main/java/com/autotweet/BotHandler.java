@@ -151,6 +151,21 @@ public class BotHandler {
             sendMessage(chatId, "現在進行中の操作はありません。");
         } else if (text.equals("/cancel_all")) {
             tweetScheduler.cancelAllPending(chatId);
+        } else if (text.equals("/accounts")) {
+            handleAccounts(chatId);
+        } else if (text.startsWith("/switch ")) {
+            String username = text.substring(8).trim().replaceFirst("^@", "");
+            sendMessage(chatId, "アカウント切り替え中: @" + username + " ...");
+            seleniumExecutor.submit(() -> handleSwitch(chatId, username));
+        } else if (text.startsWith("/login ")) {
+            String username = text.substring(7).trim().replaceFirst("^@", "");
+            session.reset();
+            session.loginUsername = username;
+            session.state = ConversationSession.State.LOGIN_WAITING_PASSWORD;
+            sendMessage(chatId, "🔑 @" + username + " のパスワードを入力してください\n（このメッセージはBotのみが受け取ります）");
+        } else if (text.startsWith("/logout ")) {
+            String username = text.substring(8).trim().replaceFirst("^@", "");
+            handleLogout(chatId, username);
         } else if (text.equals("/shadowban")) {
             sendMessage(chatId, "シャドウBANチェック中...");
             seleniumExecutor.submit(() -> handleShadowBan(chatId));
@@ -290,6 +305,68 @@ public class BotHandler {
                     sendMessage(chatId, "/confirm で確定、/cancel でキャンセルしてください。");
                 }
             }
+
+            case LOGIN_WAITING_PASSWORD -> {
+                String username = session.loginUsername;
+                String password = text;
+                session.state = ConversationSession.State.IDLE; // 仮にリセット（後で上書き）
+                sendMessage(chatId, "ログイン中: @" + username + " ...");
+                seleniumExecutor.submit(() -> {
+                    try {
+                        TwitterBot.LoginResult result = twitterBot.loginAccount(username, password);
+                        switch (result) {
+                            case SUCCESS -> {
+                                String cookiesJson = twitterBot.getCookiesJson();
+                                db.saveCookies(username, cookiesJson);
+                                session.reset();
+                                db.deleteSession(chatId);
+                                sendMessage(chatId, "✅ @" + username + " ログイン成功！\nCookieを保存しました。");
+                            }
+                            case NEEDS_2FA -> {
+                                session.loginUsername = username;
+                                session.state = ConversationSession.State.LOGIN_WAITING_2FA;
+                                db.saveSession(chatId, session.serialize());
+                                sendMessage(chatId, "🔐 2FA認証コードを入力してください:");
+                            }
+                            case FAILED -> {
+                                session.reset();
+                                db.deleteSession(chatId);
+                                sendMessage(chatId, "❌ ログイン失敗。ユーザー名またはパスワードを確認してください。");
+                            }
+                        }
+                    } catch (Exception e) {
+                        session.reset();
+                        db.deleteSession(chatId);
+                        sendMessage(chatId, "❌ ログインエラー: " + e.getMessage());
+                    }
+                });
+            }
+
+            case LOGIN_WAITING_2FA -> {
+                String username = session.loginUsername;
+                String code = text.trim();
+                sendMessage(chatId, "2FAコード送信中...");
+                seleniumExecutor.submit(() -> {
+                    try {
+                        TwitterBot.LoginResult result = twitterBot.submit2FA(code);
+                        if (result == TwitterBot.LoginResult.SUCCESS) {
+                            String cookiesJson = twitterBot.getCookiesJson();
+                            db.saveCookies(username, cookiesJson);
+                            session.reset();
+                            db.deleteSession(chatId);
+                            sendMessage(chatId, "✅ @" + username + " 2FA認証成功！\nCookieを保存しました。");
+                        } else {
+                            session.reset();
+                            db.deleteSession(chatId);
+                            sendMessage(chatId, "❌ 2FA認証失敗。/login @" + username + " から再試行してください。");
+                        }
+                    } catch (Exception e) {
+                        session.reset();
+                        db.deleteSession(chatId);
+                        sendMessage(chatId, "❌ 2FAエラー: " + e.getMessage());
+                    }
+                });
+            }
         }
     }
 
@@ -364,6 +441,50 @@ public class BotHandler {
         sendMessage(chatId, sb.toString().trim());
     }
 
+    private void handleAccounts(long chatId) {
+        List<Database.AccountRecord> accounts = db.listAccounts();
+        if (accounts.isEmpty()) {
+            sendMessage(chatId, "保存済みアカウントはありません。\n/login @username でログインしてください。");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("📋 保存済みアカウント一覧\n\n");
+        int i = 1;
+        for (Database.AccountRecord a : accounts) {
+            sb.append(i++).append(". @").append(a.username())
+              .append("\n   保存日時: ").append(a.savedAt()).append("\n\n");
+        }
+        sb.append("切り替え: /switch @username\n削除: /logout @username");
+        sendMessage(chatId, sb.toString().trim());
+    }
+
+    private void handleSwitch(long chatId, String username) {
+        String cookiesJson = db.loadCookies(username);
+        if (cookiesJson == null) {
+            sendMessage(chatId, "❌ @" + username + " のCookieが見つかりません。\n/login @" + username + " でログインしてください。");
+            return;
+        }
+        try {
+            twitterBot.applyCookies(cookiesJson);
+            String currentUrl = twitterBot.getDriver().getCurrentUrl();
+            if (currentUrl.contains("/login") || currentUrl.contains("/i/flow")) {
+                sendMessage(chatId, "⚠️ @" + username + " のCookieが無効です。\n/login @" + username + " で再ログインしてください。");
+            } else {
+                sendMessage(chatId, "✅ @" + username + " に切り替えました。");
+            }
+        } catch (Exception e) {
+            sendMessage(chatId, "❌ アカウント切り替えエラー: " + e.getMessage());
+        }
+    }
+
+    private void handleLogout(long chatId, String username) {
+        boolean deleted = db.deleteCookies(username);
+        if (deleted) {
+            sendMessage(chatId, "🗑 @" + username + " のCookieを削除しました。");
+        } else {
+            sendMessage(chatId, "❌ @" + username + " のCookieが見つかりません。");
+        }
+    }
+
     private void handleShadowBan(long chatId) {
         try {
             BanCheckContext ctx = new BanCheckContext(
@@ -377,15 +498,20 @@ public class BotHandler {
 
     private String helpText() {
         return "🤖 AutoTweetWork Bot\n\n"
-                + "/start, /batch     — 一括スケジュールウィザード\n"
-                + "/tweet <テキスト>  — 即時投稿\n"
-                + "/delete <URL>      — ツイート削除\n"
-                + "/status            — 本日のスケジュール状況\n"
-                + "/list              — 予約一覧 + 直近履歴\n"
-                + "/cancel            — ウィザードをキャンセル（どの手順でも即中断）\n"
-                + "/cancel_all        — 予約を全キャンセル\n"
-                + "/shadowban         — シャドウBAN手動チェック\n"
-                + "/help              — このメッセージ\n\n"
+                + "/start, /batch         — 一括スケジュールウィザード\n"
+                + "/tweet <テキスト>      — 即時投稿\n"
+                + "/delete <URL>          — ツイート削除\n"
+                + "/status                — 本日のスケジュール状況\n"
+                + "/list                  — 予約一覧 + 直近履歴\n"
+                + "/cancel                — ウィザードをキャンセル\n"
+                + "/cancel_all            — 予約を全キャンセル\n"
+                + "/shadowban             — シャドウBAN手動チェック\n"
+                + "\n🔑 アカウント管理\n"
+                + "/accounts              — 保存済みアカウント一覧\n"
+                + "/switch @username      — アカウント切り替え\n"
+                + "/login @username       — 新規ログイン後Cookie保存\n"
+                + "/logout @username      — Cookie削除\n"
+                + "\n/help                  — このメッセージ\n\n"
                 + "💡 X.comのURLを送ると削除確認\n"
                 + "💡 不可視文字は常時自動挿入されます";
     }

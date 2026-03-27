@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mvn compile:*)",
+      "Bash(mvn:*)",
+      "Bash(cmd.exe /c start \"\" \"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\" --user-data-dir=\"C:\\\\chrome-x-profile\")",
+      "Bash(curl -s \"https://api.telegram.org/bot8533297896:AAEr73kQ9B7lgRItjlSnSdWNluLC8kGPNE4/getMe\")",
+      "Bash(taskkill /F /IM java.exe)",
+      "Bash(cmd.exe /c \"taskkill /F /IM java.exe\")",
+      "Bash(cmd.exe /c \"taskkill /F /IM chrome.exe 2>nul & del /F \\\\\"C:\\\\chrome-x-profile\\\\SingletonLock\\\\\" 2>nul & del /F \\\\\"C:\\\\chrome-x-profile\\\\SingletonCookie\\\\\" 2>nul & del /F \\\\\"C:\\\\chrome-x-profile\\\\SingletonSocket\\\\\" 2>nul & echo done\")",
+      "Bash(cmd.exe /c \"taskkill /F /IM chrome.exe /IM chromedriver.exe /IM java.exe 2>nul & echo killed\")",
+      "Bash(cmd.exe /c \"dir C:\\\\chrome-x-profile\\\\Default\\\\Cookies 2>nul && echo PROFILE_EXISTS || echo PROFILE_MISSING\")",
+      "Bash(cmd.exe /c \"dir C:\\\\chrome-x-profile\" 2>&1)",
+      "Bash(cmd.exe /c \"taskkill /F /IM chrome.exe /IM chromedriver.exe 2>nul & echo done\")",
+      "Bash(cmd.exe /c \"taskkill /F /IM java.exe 2>nul & taskkill /F /IM chrome.exe 2>nul & echo done\")",
+      "Skill(update-config)"
+    ]
+  }
+}

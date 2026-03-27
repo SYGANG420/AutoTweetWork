@@ -13,11 +13,11 @@ import java.util.List;
  * Selenium 4.6+ の Selenium Manager が ChromeDriver を自動管理する
  *
  * 安定起動のための対策:
- *  1. chrome.exe / chromedriver.exe を強制終了後 3 秒待機でロック解放
+ *  1. pkill で chrome / chromedriver を強制終了後 3 秒待機でロック解放
  *  2. Local State の exit_type を "Normal" に書き換えてセッション復元ダイアログを抑制
  *  3. --remote-debugging-port=9222 で固定ポートを使用
- *  4. --disable-extensions 等の安定化フラグを追加
- *  5. PageLoadStrategy.EAGER で DOM 準備完了時点で制御を返す
+ *  4. --headless=new で Linux VPS（ディスプレイなし）対応
+ *  5. --disable-extensions 等の安定化フラグを追加
  *  6. 起動失敗時は最大 3 回リトライ
  */
 public class BrowserManager {
@@ -81,6 +81,9 @@ public class BrowserManager {
         // ---- 固定ポート（ランダムポートによる不安定を排除） ----
         options.addArguments("--remote-debugging-port=" + REMOTE_DEBUG_PORT);
 
+        // ---- ヘッドレスモード（Linux VPS用） ----
+        options.addArguments("--headless=new");
+
         // ---- 安定起動フラグ ----
         options.addArguments("--no-sandbox");
         options.addArguments("--disable-gpu");
@@ -105,10 +108,10 @@ public class BrowserManager {
     private static void killExistingChrome(String profilePath) {
         System.out.println("[Browser] 既存のChromeプロセスを終了します...");
         try {
-            new ProcessBuilder("cmd.exe", "/c",
-                    "taskkill /F /IM chrome.exe /IM chromedriver.exe 2>nul")
+            new ProcessBuilder("pkill", "-f", "chrome")
                     .start().waitFor();
-            // ロック解放には Windows で 2〜3 秒かかる場合がある
+            new ProcessBuilder("pkill", "-f", "chromedriver")
+                    .start().waitFor();
             Thread.sleep(3000);
         } catch (Exception e) {
             // プロセスが存在しない場合は無視

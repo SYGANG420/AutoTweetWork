@@ -25,6 +25,11 @@ public class BrowserManager {
     /** Selenium が ChromeDriver と通信するポート（固定） */
     private static final int REMOTE_DEBUG_PORT = 9222;
 
+    static {
+        // Snap版ChromeDriverは Google Chrome と非互換のため、専用バイナリを直接指定
+        System.setProperty("webdriver.chrome.driver", "/usr/local/bin/chromedriver");
+    }
+
     public static ChromeDriver createDriver(String profilePath) {
         Exception lastException = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
@@ -56,6 +61,7 @@ public class BrowserManager {
      */
     public static ChromeDriver createIncognitoDriver() {
         ChromeOptions options = new ChromeOptions();
+        options.setBinary("/opt/google/chrome/google-chrome");
         options.addArguments("--incognito");
         options.addArguments("--headless=new");
         options.addArguments("--no-sandbox");
@@ -80,6 +86,9 @@ public class BrowserManager {
 
         // ---- 固定ポート（ランダムポートによる不安定を排除） ----
         options.addArguments("--remote-debugging-port=" + REMOTE_DEBUG_PORT);
+
+        // ---- Chromeバイナリパス（シンボリックリンク非対応のChromeDriverのため直接指定） ----
+        options.setBinary("/opt/google/chrome/google-chrome");
 
         // ---- ヘッドレスモード（Linux VPS用） ----
         options.addArguments("--headless=new");

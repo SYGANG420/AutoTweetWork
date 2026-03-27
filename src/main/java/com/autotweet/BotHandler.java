@@ -52,6 +52,7 @@ public class BotHandler {
         this.db = db;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
+                .version(java.net.http.HttpClient.Version.HTTP_1_1) // HTTP/2の多重化による409競合を回避
                 .build();
         this.tweetScheduler  = new TweetScheduler(seleniumExecutor, twitterBot, db, this::sendMessage);
         this.banCheckService = BanCheckService.createProduction(db);
@@ -86,14 +87,31 @@ public class BotHandler {
     public void start() {
         running.set(true);
         long offset = 0;
+        boolean shortPollingMode = false;
+        long shortPollingUntil = 0; // ショートポーリングモード終了時刻（ms）
         System.out.println("[Bot] ポーリング開始");
 
         while (running.get()) {
             try {
-                String json = getUpdates(offset, 30);
-                if (json == null) continue;
+                // 409後は5分間ショートポーリングを維持してから再試行
+                if (shortPollingMode && System.currentTimeMillis() > shortPollingUntil) {
+                    shortPollingMode = false;
+                    System.out.println("[Bot] ロングポーリング再試行...");
+                }
+
+                String json = getUpdates(offset, shortPollingMode ? 0 : 30);
+                if (json == null) {
+                    if (!shortPollingMode) {
+                        System.out.println("[Bot] ロングポーリング競合 → ショートポーリングモードへ (5分間)");
+                        shortPollingMode = true;
+                        shortPollingUntil = System.currentTimeMillis() + 5 * 60 * 1000;
+                    }
+                    Thread.sleep(3000);
+                    continue;
+                }
                 long maxId = parseAndDispatch(json, offset);
                 if (maxId >= offset) offset = maxId + 1;
+                if (shortPollingMode) Thread.sleep(2000); // ショートポーリング間隔
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -593,8 +611,7 @@ public class BotHandler {
 
         HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
         if (res.statusCode() == 409) {
-            System.err.println("[Bot] 409 Conflict — 5秒後リトライ");
-            Thread.sleep(5000);
+            System.err.println("[Bot] 409 Conflict — 他のセッションと競合 (ショートポーリングへ切替)");
             return null;
         }
         if (res.statusCode() != 200) {

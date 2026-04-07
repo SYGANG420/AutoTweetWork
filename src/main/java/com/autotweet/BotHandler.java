@@ -32,7 +32,7 @@ public class BotHandler {
     private static final int MAX_DAILY = 50;
 
     private final String token;
-    private final long allowedChatId;
+    private final java.util.Set<Long> allowedChatIds;
     private final TwitterBot twitterBot;
     private final Database db;
     private final TweetScheduler tweetScheduler;
@@ -44,10 +44,10 @@ public class BotHandler {
 
     private final ConcurrentHashMap<Long, ConversationSession> sessions = new ConcurrentHashMap<>();
 
-    public BotHandler(String token, String botUsername, long allowedChatId,
+    public BotHandler(String token, String botUsername, java.util.Set<Long> allowedChatIds,
                       TwitterBot twitterBot, Database db) {
         this.token = token;
-        this.allowedChatId = allowedChatId;
+        this.allowedChatIds = allowedChatIds;
         this.twitterBot = twitterBot;
         this.db = db;
         this.http = HttpClient.newBuilder()
@@ -132,8 +132,8 @@ public class BotHandler {
     // ===================== コマンドディスパッチ =====================
 
     private void dispatchCommand(long chatId, String rawText) {
-        if (allowedChatId != 0 && chatId != allowedChatId) {
-            sendMessage(chatId, "このチャットは許可されていません。");
+        if (!allowedChatIds.isEmpty() && !allowedChatIds.contains(chatId)) {
+            sendMessage(chatId, "このチャットは許可されていません。\nあなたのChat ID: " + chatId);
             return;
         }
 
@@ -187,6 +187,8 @@ public class BotHandler {
         } else if (text.equals("/shadowban")) {
             sendMessage(chatId, "シャドウBANチェック中...");
             seleniumExecutor.submit(() -> handleShadowBan(chatId));
+        } else if (text.equals("/ping")) {
+            sendMessage(chatId, "Pong!");
         } else if (text.equals("/help")) {
             sendMessage(chatId, helpText());
 
@@ -524,6 +526,7 @@ public class BotHandler {
                 + "/cancel                — ウィザードをキャンセル\n"
                 + "/cancel_all            — 予約を全キャンセル\n"
                 + "/shadowban             — シャドウBAN手動チェック\n"
+                + "/ping                  — 疎通確認 (Pong!)\n"
                 + "\n🔑 アカウント管理\n"
                 + "/accounts              — 保存済みアカウント一覧\n"
                 + "/switch @username      — アカウント切り替え\n"

@@ -27,12 +27,16 @@ public class Config {
         return get("TELEGRAM_BOT_USERNAME", "");
     }
 
-    public static long getTelegramAllowedChatId() {
-        try {
-            return Long.parseLong(get("TELEGRAM_ALLOWED_CHAT_ID", "0"));
-        } catch (NumberFormatException e) {
-            return 0L;
+    public static java.util.Set<Long> getTelegramAllowedChatIds() {
+        String raw = get("TELEGRAM_ALLOWED_CHAT_ID", "0");
+        java.util.Set<Long> ids = new java.util.HashSet<>();
+        for (String part : raw.split(",")) {
+            try {
+                long id = Long.parseLong(part.trim());
+                if (id != 0) ids.add(id);
+            } catch (NumberFormatException ignored) {}
         }
+        return ids;
     }
 
     private static String get(String key, String defaultValue) {

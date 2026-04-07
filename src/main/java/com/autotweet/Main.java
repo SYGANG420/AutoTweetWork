@@ -13,9 +13,9 @@ public class Main {
     public static void main(String[] args) throws Exception {
         String profilePath    = Config.getChromeProfilePath();
         String twitterUser    = Config.getTwitterUsername();
-        String botToken       = Config.getTelegramBotToken();
-        String botUsername    = Config.getTelegramBotUsername();
-        long   allowedChatId  = Config.getTelegramAllowedChatId();
+        String botToken                        = Config.getTelegramBotToken();
+        String botUsername                     = Config.getTelegramBotUsername();
+        java.util.Set<Long> allowedChatIds     = Config.getTelegramAllowedChatIds();
 
         System.out.println("=== AutoTweetWork ===");
         System.out.println("Chrome profile : " + profilePath);
@@ -34,11 +34,11 @@ public class Main {
         // Telegram Bot トークンが設定されていればBot常駐モード
         if (!botToken.isBlank() && !botToken.equals("your_bot_token_here")) {
             System.out.println("Telegram bot   : @" + botUsername);
-            System.out.println("Allowed chat   : " + (allowedChatId == 0 ? "全員" : allowedChatId));
+            System.out.println("Allowed chats  : " + (allowedChatIds.isEmpty() ? "全員" : allowedChatIds));
             System.out.println();
             System.out.println(">>> Telegram Bot 起動中... (Ctrl+C で停止)");
 
-            BotHandler botHandler = new BotHandler(botToken, botUsername, allowedChatId, twitterBot, db);
+            BotHandler botHandler = new BotHandler(botToken, botUsername, allowedChatIds, twitterBot, db);
 
             // JVMシャットダウン時にChromeとBotを停止
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {

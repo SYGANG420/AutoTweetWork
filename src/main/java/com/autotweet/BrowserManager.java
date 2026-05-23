@@ -10,39 +10,61 @@ import java.util.List;
 
 /**
  * Chrome プロファイル固定で WebDriver を生成する
- * Selenium 4.6+ の Selenium Manager が ChromeDriver を自動管理する
  *
- * 安定起動のための対策:
- *  1. pkill で chrome / chromedriver を強制終了後 3 秒待機でロック解放
- *  2. Local State の exit_type を "Normal" に書き換えてセッション復元ダイアログを抑制
- *  3. --remote-debugging-port=9222 で固定ポートを使用
- *  4. --headless=new で Linux VPS（ディスプレイなし）対応
- *  5. --disable-extensions 等の安定化フラグを追加
+ * 安定起動・ボット検知回避のための対策:
+ *  1. Xvfb 仮想ディスプレイ（DISPLAY=:99）で非ヘッドレス起動 — headless 検知を根本排除
+ *  2. --disable-blink-features=AutomationControlled + excludeSwitches で webdriver フラグ除去
+ *  3. useAutomationExtension=false で自動化拡張を無効化
+ *  4. pkill + ロックファイル削除でプロファイル競合を防止
+ *  5. exit_type を Normal に書き換えてセッション復元ダイアログを抑制
  *  6. 起動失敗時は最大 3 回リトライ
  */
 public class BrowserManager {
 
-    /** Selenium が ChromeDriver と通信するポート（固定） */
     private static final int REMOTE_DEBUG_PORT = 9222;
+    private static final String DISPLAY = ":99";
+
+    // Xvfb プロセス（JVM 終了時に一緒に終了させる）
+    private static Process xvfbProcess = null;
 
     static {
-        // Snap版ChromeDriverは Google Chrome と非互換のため、専用バイナリを直接指定
         System.setProperty("webdriver.chrome.driver", "/usr/local/bin/chromedriver");
+        startXvfb();
+    }
+
+    /** Xvfb 仮想ディスプレイを起動する（未起動の場合のみ） */
+    private static synchronized void startXvfb() {
+        try {
+            // 既に起動済みか確認
+            Process check = new ProcessBuilder("pgrep", "-f", "Xvfb " + DISPLAY).start();
+            check.waitFor();
+            if (check.exitValue() == 0) {
+                System.out.println("[Browser] Xvfb already running on " + DISPLAY);
+                return;
+            }
+            xvfbProcess = new ProcessBuilder(
+                    "/usr/bin/Xvfb", DISPLAY, "-screen", "0", "1440x900x24", "-ac", "+extension", "GLX")
+                    .redirectErrorStream(true)
+                    .start();
+            Thread.sleep(1500);
+            System.out.println("[Browser] Xvfb started on " + DISPLAY);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                if (xvfbProcess != null) xvfbProcess.destroyForcibly();
+            }));
+        } catch (Exception e) {
+            System.err.println("[Browser] Xvfb 起動失敗（headless にフォールバック）: " + e.getMessage());
+        }
     }
 
     public static ChromeDriver createDriver(String profilePath) {
         Exception lastException = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
-            if (attempt > 1) {
-                System.out.println("[Browser] 起動リトライ " + attempt + " 回目...");
-            }
+            if (attempt > 1) System.out.println("[Browser] 起動リトライ " + attempt + " 回目...");
             killExistingChrome(profilePath);
             fixChromeExitState(profilePath);
-
-            ChromeOptions options = buildOptions(profilePath);
+            ChromeOptions options = buildOptions(profilePath, false);
             try {
-                System.out.println("[Browser] Chromeを起動します (プロファイル: " + profilePath
-                        + ", port: " + REMOTE_DEBUG_PORT + ")");
+                System.out.println("[Browser] Chrome起動 (プロファイル: " + profilePath + ")");
                 ChromeDriver driver = new ChromeDriver(options);
                 System.out.println("[Browser] Chrome 起動成功");
                 return driver;
@@ -55,43 +77,27 @@ public class BrowserManager {
         throw new RuntimeException("[Browser] Chrome 起動に 3 回失敗しました", lastException);
     }
 
-    /**
-     * 非ログイン状態確認用のヘッドレス Incognito ドライバーを生成する
-     * 既存の Chrome プロセスを終了させない
-     */
+    /** 非ログイン状態確認用のインコグニトドライバー（Xvfb使用） */
     public static ChromeDriver createIncognitoDriver() {
-        ChromeOptions options = new ChromeOptions();
-        options.setBinary("/opt/google/chrome/google-chrome");
+        ChromeOptions options = buildOptions(null, true);
         options.addArguments("--incognito");
-        options.addArguments("--headless=new");
-        options.addArguments("--no-sandbox");
-        options.addArguments("--disable-gpu");
-        options.addArguments("--disable-dev-shm-usage");
-        options.addArguments("--no-first-run");
-        options.addArguments("--no-default-browser-check");
-        options.addArguments("--disable-blink-features=AutomationControlled");
-        options.addArguments("--disable-extensions");
-        // user-data-dir 未指定 = ログインなし
         return new ChromeDriver(options);
     }
 
     // ===================== PRIVATE =====================
 
-    private static ChromeOptions buildOptions(String profilePath) {
+    private static ChromeOptions buildOptions(String profilePath, boolean incognito) {
         ChromeOptions options = new ChromeOptions();
-
-        // ---- プロファイル（ログイン済み Cookie を維持） ----
-        options.addArguments("--user-data-dir=" + profilePath);
-        options.addArguments("--profile-directory=Default");
-
-        // ---- 固定ポート（ランダムポートによる不安定を排除） ----
-        options.addArguments("--remote-debugging-port=" + REMOTE_DEBUG_PORT);
-
-        // ---- Chromeバイナリパス（シンボリックリンク非対応のChromeDriverのため直接指定） ----
         options.setBinary("/opt/google/chrome/google-chrome");
 
-        // ---- ヘッドレスモード（Linux VPS用） ----
-        options.addArguments("--headless=new");
+        if (profilePath != null) {
+            options.addArguments("--user-data-dir=" + profilePath);
+            options.addArguments("--profile-directory=Default");
+            options.addArguments("--remote-debugging-port=" + REMOTE_DEBUG_PORT);
+        }
+
+        // ---- 表示設定（Xvfb使用で非ヘッドレス — headless 検知を排除） ----
+        options.addArguments("--display=" + DISPLAY);
 
         // ---- 安定起動フラグ ----
         options.addArguments("--no-sandbox");
@@ -99,14 +105,15 @@ public class BrowserManager {
         options.addArguments("--disable-dev-shm-usage");
         options.addArguments("--no-first-run");
         options.addArguments("--no-default-browser-check");
-        options.addArguments("--disable-extensions");            // 拡張機能によるクラッシュ防止
-        options.addArguments("--disable-restore-session-state"); // セッション自動復元を無効化
-        options.addArguments("--hide-crash-restore-bubble");    // クラッシュ復元バブルを非表示
-        options.addArguments("--window-size=1440,900");          // 明示的なウィンドウサイズ（モーダルが正常描画されるサイズ）
+        options.addArguments("--disable-extensions");
+        options.addArguments("--disable-restore-session-state");
+        options.addArguments("--hide-crash-restore-bubble");
+        options.addArguments("--window-size=1440,900");
 
-        // ---- 自動化検出を回避 ----
+        // ---- ボット検知回避（最重要） ----
         options.addArguments("--disable-blink-features=AutomationControlled");
-        options.setExperimentalOption("excludeSwitches", List.of("enable-automation"));
+        options.setExperimentalOption("excludeSwitches", List.of("enable-automation", "enable-logging"));
+        options.setExperimentalOption("useAutomationExtension", false);
 
         return options;
     }

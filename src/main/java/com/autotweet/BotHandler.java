@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalTime;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -41,6 +42,7 @@ public class BotHandler {
     private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final BanCheckService banCheckService;
+    private final VncManager vncManager = new VncManager();
 
     private final ConcurrentHashMap<Long, ConversationSession> sessions = new ConcurrentHashMap<>();
 
@@ -148,51 +150,100 @@ public class BotHandler {
             return;
         }
 
-        // /コマンド
-        if (text.equals("/start") || text.equals("/batch")) {
+        // ボタン callback_data & コマンド 統合ディスパッチ
+        if (text.equals("/start") || text.equals("menu") || text.equals("/help")) {
+            showMainMenu(chatId);
+
+        } else if (text.equals("batch") || text.equals("/batch")) {
             session.reset();
             session.state = ConversationSession.State.BATCH_WAITING_START;
-            sendMessage(chatId, "📅 一括スケジュール\n\n① 開始時間を教えてください\n（例: 09:00）");
+            sendCancelable(chatId, "📅 一括スケジュール\n\n① 開始時間を教えてください\n（例: 09:00）");
+
+        } else if (text.equals("tweet")) {
+            session.reset();
+            session.state = ConversationSession.State.TWEET_WAITING_CONTENT;
+            sendCancelable(chatId, "🐦 即時投稿\n\n投稿するテキストを入力してください:");
+
         } else if (text.startsWith("/tweet ")) {
             String t = text.substring(7).trim();
             sendMessage(chatId, "投稿中...");
             seleniumExecutor.submit(() -> handleTweet(chatId, t));
-        } else if (text.startsWith("/delete ")) {
-            String url = stripBrackets(text.substring(8).trim());
-            sendMessage(chatId, "削除中...");
-            seleniumExecutor.submit(() -> handleDelete(chatId, url));
-        } else if (text.equals("/status")) {
+
+        } else if (text.equals("status") || text.equals("/status")) {
             handleStatus(chatId);
-        } else if (text.equals("/list")) {
+
+        } else if (text.equals("list") || text.equals("/list")) {
             handleList(chatId);
-        } else if (text.equals("/cancel")) {
-            sendMessage(chatId, "現在進行中の操作はありません。");
-        } else if (text.equals("/cancel_all")) {
+
+        } else if (text.equals("accounts") || text.equals("/accounts")) {
+            showAccountsMenu(chatId);
+
+        } else if (text.equals("shadowban") || text.equals("/shadowban")) {
+            sendMessage(chatId, "🕵️ シャドウBANチェック中...");
+            seleniumExecutor.submit(() -> handleShadowBan(chatId));
+
+        } else if (text.equals("cancel_all_confirm")) {
+            sendMenuMessage(chatId, "❌ 本当に全ての予約をキャンセルしますか？",
+                List.of(List.of(new String[]{"✅ キャンセルする", "cancel_all_do"},
+                                new String[]{"⬅️ 戻る",          "menu"})));
+
+        } else if (text.equals("cancel_all_do") || text.equals("/cancel_all")) {
             tweetScheduler.cancelAllPending(chatId);
-        } else if (text.equals("/accounts")) {
-            handleAccounts(chatId);
-        } else if (text.startsWith("/switch ")) {
-            String username = text.substring(8).trim().replaceFirst("^@", "");
-            sendMessage(chatId, "アカウント切り替え中: @" + username + " ...");
-            seleniumExecutor.submit(() -> handleSwitch(chatId, username));
+            sendMessage(chatId, "✅ 全予約をキャンセルしました。");
+            showMainMenu(chatId);
+
+        } else if (text.equals("login_new")) {
+            session.reset();
+            session.state = ConversationSession.State.LOGIN_WAITING_USERNAME;
+            sendCancelable(chatId, "🔑 新規ログイン\n\nログインするアカウントの @username を入力してください:");
+
         } else if (text.startsWith("/login ")) {
             String username = text.substring(7).trim().replaceFirst("^@", "");
             session.reset();
             session.loginUsername = username;
-            session.state = ConversationSession.State.LOGIN_WAITING_PASSWORD;
-            sendMessage(chatId, "🔑 @" + username + " のパスワードを入力してください\n（このメッセージはBotのみが受け取ります）");
+            session.state = ConversationSession.State.LOGIN_WAITING_MANUAL;
+            sendMessage(chatId, "🌐 @" + username + " の手動ログインを準備中...");
+            seleniumExecutor.submit(() -> startManualLogin(chatId, username, session));
+
+        } else if (text.startsWith("switch:")) {
+            String username = text.substring(7);
+            sendMessage(chatId, "🔄 アカウント切り替え中: @" + username + " ...");
+            seleniumExecutor.submit(() -> handleSwitch(chatId, username));
+
+        } else if (text.startsWith("/switch ")) {
+            String username = text.substring(8).trim().replaceFirst("^@", "");
+            sendMessage(chatId, "🔄 アカウント切り替え中: @" + username + " ...");
+            seleniumExecutor.submit(() -> handleSwitch(chatId, username));
+
+        } else if (text.startsWith("logout_ask:")) {
+            String username = text.substring(11);
+            sendMenuMessage(chatId, "🗑 @" + username + " のCookieを削除しますか？",
+                List.of(List.of(new String[]{"✅ 削除する",   "logout_do:" + username},
+                                new String[]{"⬅️ 戻る",       "accounts"})));
+
+        } else if (text.startsWith("logout_do:")) {
+            String username = text.substring(10);
+            handleLogout(chatId, username);
+            showAccountsMenu(chatId);
+
         } else if (text.startsWith("/logout ")) {
             String username = text.substring(8).trim().replaceFirst("^@", "");
             handleLogout(chatId, username);
-        } else if (text.equals("/shadowban")) {
-            sendMessage(chatId, "シャドウBANチェック中...");
-            seleniumExecutor.submit(() -> handleShadowBan(chatId));
+            showAccountsMenu(chatId);
+
+        } else if (text.startsWith("/delete ")) {
+            String url = stripBrackets(text.substring(8).trim());
+            sendMessage(chatId, "削除中...");
+            seleniumExecutor.submit(() -> handleDelete(chatId, url));
+
+        } else if (text.equals("/cancel")) {
+            sendMessage(chatId, "現在進行中の操作はありません。");
+            showMainMenu(chatId);
+
         } else if (text.equals("/ping")) {
             sendMessage(chatId, "Pong!");
-        } else if (text.equals("/help")) {
-            sendMessage(chatId, helpText());
 
-        // コマンドなし: X.com URL → 自動削除確認
+        // X.com URL → 自動削除確認
         } else if (isTwitterUrl(text)) {
             String url = stripBrackets(text);
             session.tweetContent = url;
@@ -201,12 +252,11 @@ public class BotHandler {
                     "🗑 このツイートを削除しますか？\n" + url,
                     "/confirm_delete", "/cancel");
 
-        // コマンドなし: テキスト送信 → エラー
         } else if (!text.startsWith("/")) {
-            sendMessage(chatId, "コマンドを使用してください。/help で一覧確認");
+            showMainMenu(chatId);
 
         } else {
-            sendMessage(chatId, "不明なコマンドです。/help でコマンド一覧を確認してください。");
+            showMainMenu(chatId);
         }
 
         // セッション状態を DB に保存（再起動後も復元できるように）
@@ -329,8 +379,8 @@ public class BotHandler {
             case LOGIN_WAITING_PASSWORD -> {
                 String username = session.loginUsername;
                 String password = text;
-                session.state = ConversationSession.State.IDLE; // 仮にリセット（後で上書き）
-                sendMessage(chatId, "ログイン中: @" + username + " ...");
+                session.state = ConversationSession.State.IDLE;
+                sendMessage(chatId, "ログイン中: @" + username + " ...\n（ボット検知回避を適用中）");
                 seleniumExecutor.submit(() -> {
                     try {
                         TwitterBot.LoginResult result = twitterBot.loginAccount(username, password);
@@ -346,15 +396,29 @@ public class BotHandler {
                                 session.loginUsername = username;
                                 session.state = ConversationSession.State.LOGIN_WAITING_2FA;
                                 db.saveSession(chatId, session.serialize());
-                                sendMessage(chatId, "🔐 2FA認証コードを入力してください:");
+                                byte[] ss = twitterBot.takeScreenshot();
+                                if (ss != null) sendPhoto(chatId, ss, "2FA認証画面");
+                                sendMessage(chatId, "🔐 認証コード（TOTP/メール）を入力してください:");
+                            }
+                            case NEEDS_SMS -> {
+                                session.loginUsername = username;
+                                session.state = ConversationSession.State.LOGIN_WAITING_SMS;
+                                db.saveSession(chatId, session.serialize());
+                                byte[] ss = twitterBot.takeScreenshot();
+                                if (ss != null) sendPhoto(chatId, ss, "SMS認証画面");
+                                sendMessage(chatId, "📱 SMS認証が必要です。\n携帯電話に届いた認証コードを入力してください:");
                             }
                             case FAILED -> {
+                                byte[] ss = twitterBot.takeScreenshot();
+                                if (ss != null) sendPhoto(chatId, ss, "ログイン失敗画面");
                                 session.reset();
                                 db.deleteSession(chatId);
-                                sendMessage(chatId, "❌ ログイン失敗。ユーザー名またはパスワードを確認してください。");
+                                sendMessage(chatId, "❌ ログイン失敗。スクリーンショットを確認してください。\n/login @" + username + " で再試行できます。");
                             }
                         }
                     } catch (Exception e) {
+                        byte[] ss = twitterBot.takeScreenshot();
+                        if (ss != null) sendPhoto(chatId, ss, "エラー時の画面");
                         session.reset();
                         db.deleteSession(chatId);
                         sendMessage(chatId, "❌ ログインエラー: " + e.getMessage());
@@ -376,6 +440,8 @@ public class BotHandler {
                             db.deleteSession(chatId);
                             sendMessage(chatId, "✅ @" + username + " 2FA認証成功！\nCookieを保存しました。");
                         } else {
+                            byte[] ss = twitterBot.takeScreenshot();
+                            if (ss != null) sendPhoto(chatId, ss, "2FA失敗画面");
                             session.reset();
                             db.deleteSession(chatId);
                             sendMessage(chatId, "❌ 2FA認証失敗。/login @" + username + " から再試行してください。");
@@ -384,6 +450,34 @@ public class BotHandler {
                         session.reset();
                         db.deleteSession(chatId);
                         sendMessage(chatId, "❌ 2FAエラー: " + e.getMessage());
+                    }
+                });
+            }
+
+            case LOGIN_WAITING_SMS -> {
+                String username = session.loginUsername;
+                String code = text.trim();
+                sendMessage(chatId, "SMS認証コード送信中...");
+                seleniumExecutor.submit(() -> {
+                    try {
+                        TwitterBot.LoginResult result = twitterBot.submitSmsCode(code);
+                        if (result == TwitterBot.LoginResult.SUCCESS) {
+                            String cookiesJson = twitterBot.getCookiesJson();
+                            db.saveCookies(username, cookiesJson);
+                            session.reset();
+                            db.deleteSession(chatId);
+                            sendMessage(chatId, "✅ @" + username + " SMS認証成功！\nCookieを保存しました。");
+                        } else {
+                            byte[] ss = twitterBot.takeScreenshot();
+                            if (ss != null) sendPhoto(chatId, ss, "SMS認証失敗画面");
+                            session.reset();
+                            db.deleteSession(chatId);
+                            sendMessage(chatId, "❌ SMS認証失敗。/login @" + username + " から再試行してください。");
+                        }
+                    } catch (Exception e) {
+                        session.reset();
+                        db.deleteSession(chatId);
+                        sendMessage(chatId, "❌ SMSエラー: " + e.getMessage());
                     }
                 });
             }
@@ -459,6 +553,90 @@ public class BotHandler {
         }
 
         sendMessage(chatId, sb.toString().trim());
+    }
+
+    // ===================== メニュー表示 =====================
+
+    private void showMainMenu(long chatId) {
+        sendMenuMessage(chatId, "🤖 AutoTweetWork — メニュー",
+            List.of(
+                List.of(new String[]{"📅 一括スケジュール", "batch"},
+                        new String[]{"🐦 即時投稿",         "tweet"}),
+                List.of(new String[]{"📊 ステータス",       "status"},
+                        new String[]{"📋 予約一覧",         "list"}),
+                List.of(new String[]{"🔑 アカウント管理",   "accounts"},
+                        new String[]{"🕵️ シャドウBANチェック", "shadowban"}),
+                List.of(new String[]{"❌ 全予約キャンセル", "cancel_all_confirm"})
+            ));
+    }
+
+    private void showAccountsMenu(long chatId) {
+        List<Database.AccountRecord> accounts = db.listAccounts();
+        List<List<String[]>> rows = new java.util.ArrayList<>();
+
+        rows.add(List.of(new String[]{"➕ 新規ログイン", "login_new"}));
+
+        for (Database.AccountRecord a : accounts) {
+            rows.add(List.of(
+                new String[]{"🔄 @" + a.username(), "switch:" + a.username()},
+                new String[]{"🗑 削除",             "logout_ask:" + a.username()}
+            ));
+        }
+
+        rows.add(List.of(new String[]{"⬅️ メニューへ戻る", "menu"}));
+
+        String header = accounts.isEmpty()
+                ? "🔑 アカウント管理\n\n保存済みアカウントはありません。"
+                : "🔑 アカウント管理\n\n保存済み: " + accounts.size() + " アカウント\n"
+                  + "🔄 = 切り替え  🗑 = Cookie削除";
+        sendMenuMessage(chatId, header, rows);
+    }
+
+    private void startManualLogin(long chatId, String username, ConversationSession session) {
+        try {
+            twitterBot.openLoginPage();
+            String vncUrl = vncManager.start();
+            sendMessage(chatId,
+                "🖥 ブラウザでURLを開いてTwitterにログインしてください:\n\n"
+                + vncUrl + "\n\n"
+                + "ログイン完了後、自動でCookieを保存します。\n"
+                + "（タイムアウト: 10分）");
+
+            // バックグラウンドで /home を監視
+            Thread watcher = new Thread(() -> {
+                long deadline = System.currentTimeMillis() + 10 * 60 * 1000L;
+                while (System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(3000); } catch (InterruptedException e) { break; }
+                    if (twitterBot.isLoggedIn()) {
+                        try {
+                            String cookiesJson = twitterBot.getCookiesJson();
+                            db.saveCookies(username, cookiesJson);
+                        } catch (Exception e) {
+                            System.err.println("[Login] Cookie保存失敗: " + e.getMessage());
+                        }
+                        vncManager.stop();
+                        session.reset();
+                        db.deleteSession(chatId);
+                        sendMessage(chatId, "✅ @" + username + " ログイン成功！\nCookieを保存しました。");
+                        showAccountsMenu(chatId);
+                        return;
+                    }
+                }
+                // タイムアウト
+                vncManager.stop();
+                session.reset();
+                db.deleteSession(chatId);
+                sendMessage(chatId, "⏰ タイムアウト（10分）。再度「新規ログイン」を押してください。");
+                showAccountsMenu(chatId);
+            }, "manual-login-watcher");
+            watcher.setDaemon(true);
+            watcher.start();
+
+        } catch (Exception e) {
+            vncManager.stop();
+            session.reset();
+            sendMessage(chatId, "❌ VNC起動エラー: " + e.getMessage());
+        }
     }
 
     private void handleAccounts(long chatId) {
@@ -639,29 +817,81 @@ public class BotHandler {
         }
     }
 
+    void sendPhoto(long chatId, byte[] imageBytes, String caption) {
+        try {
+            String boundary = "----FormBoundary" + UUID.randomUUID().toString().replace("-", "");
+            String captionPart = "--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"caption\"\r\n\r\n"
+                    + caption + "\r\n";
+            String chatIdPart = "--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n"
+                    + chatId + "\r\n";
+            String photoHeader = "--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"photo\"; filename=\"screenshot.png\"\r\n"
+                    + "Content-Type: image/png\r\n\r\n";
+            String closing = "\r\n--" + boundary + "--\r\n";
+
+            byte[] headerBytes = (chatIdPart + captionPart + photoHeader).getBytes(StandardCharsets.UTF_8);
+            byte[] closingBytes = closing.getBytes(StandardCharsets.UTF_8);
+            byte[] body = new byte[headerBytes.length + imageBytes.length + closingBytes.length];
+            System.arraycopy(headerBytes, 0, body, 0, headerBytes.length);
+            System.arraycopy(imageBytes, 0, body, headerBytes.length, imageBytes.length);
+            System.arraycopy(closingBytes, 0, body, headerBytes.length + imageBytes.length, closingBytes.length);
+
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(BASE_URL + token + "/sendPhoto"))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                    .build();
+            http.send(req, HttpResponse.BodyHandlers.ofString());
+        } catch (Exception e) {
+            System.err.println("[Bot] sendPhoto エラー: " + e.getMessage());
+        }
+    }
+
     /**
      * [✅ 確定] [❌ キャンセル] インラインキーボード付きメッセージを送信する
-     * @param confirmData  確定ボタンの callback_data
-     * @param cancelData   キャンセルボタンの callback_data
      */
     private void sendMessageWithKeyboard(long chatId, String text,
                                          String confirmData, String cancelData) {
+        sendMenuMessage(chatId, text,
+                List.of(List.of(new String[]{"✅ 確定", confirmData},
+                                new String[]{"❌ キャンセル", cancelData})));
+    }
+
+    /**
+     * 汎用インラインキーボード付きメッセージ送信。
+     * rows: List of rows. 各 row は String[]{label, callback_data} の List。
+     */
+    private void sendMenuMessage(long chatId, String text, List<List<String[]>> rows) {
         try {
-            String keyboard = "{\"inline_keyboard\":[[{\"text\":\"✅ 確定\","
-                    + "\"callback_data\":\"" + confirmData + "\"},"
-                    + "{\"text\":\"❌ キャンセル\","
-                    + "\"callback_data\":\"" + cancelData + "\"}]]}";
+            StringBuilder kb = new StringBuilder("{\"inline_keyboard\":[");
+            for (int r = 0; r < rows.size(); r++) {
+                if (r > 0) kb.append(",");
+                kb.append("[");
+                List<String[]> row = rows.get(r);
+                for (int i = 0; i < row.size(); i++) {
+                    if (i > 0) kb.append(",");
+                    kb.append("{\"text\":\"").append(escapeKbJson(row.get(i)[0])).append("\","
+                            + "\"callback_data\":\"").append(escapeKbJson(row.get(i)[1])).append("\"}");
+                }
+                kb.append("]");
+            }
+            kb.append("]}");
             String url = BASE_URL + token + "/sendMessage?chat_id=" + chatId
                     + "&text=" + URLEncoder.encode(text, StandardCharsets.UTF_8)
-                    + "&reply_markup=" + URLEncoder.encode(keyboard, StandardCharsets.UTF_8);
+                    + "&reply_markup=" + URLEncoder.encode(kb.toString(), StandardCharsets.UTF_8);
             HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(10))
-                    .GET().build();
+                    .uri(URI.create(url)).timeout(Duration.ofSeconds(10)).GET().build();
             http.send(req, HttpResponse.BodyHandlers.ofString());
         } catch (Exception e) {
-            System.err.println("[Bot] sendMessageWithKeyboard エラー: " + e.getMessage());
+            System.err.println("[Bot] sendMenuMessage エラー: " + e.getMessage());
         }
+    }
+
+    private static String escapeKbJson(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     /** callback_query のローディングスピナーを消す */

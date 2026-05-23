@@ -24,8 +24,14 @@ public class ConversationSession {
         BATCH_CONFIRMING,        // ⑥ 確認待ち
 
         // ---- アカウントログインウィザード ----
-        LOGIN_WAITING_PASSWORD,  // パスワード待ち
-        LOGIN_WAITING_2FA        // 2FA認証コード待ち
+        LOGIN_WAITING_PASSWORD,  // パスワード待ち（旧フロー・使用停止）
+        LOGIN_WAITING_2FA,       // TOTP/メール 2FA認証コード待ち
+        LOGIN_WAITING_SMS,       // SMS認証コード待ち
+        LOGIN_WAITING_MANUAL,    // 手動ログイン待ち（noVNC経由）
+        LOGIN_WAITING_USERNAME,  // ボタンから新規ログイン選択後、@username 入力待ち
+
+        // ---- その他入力待ち ----
+        TWEET_WAITING_CONTENT    // 即時投稿ボタン押下後、本文入力待ち
     }
 
     public State state = State.IDLE;

@@ -6,6 +6,8 @@ import org.openqa.selenium.interactions.Actions;
 import org.openqa.selenium.support.ui.ExpectedConditions;
 import org.openqa.selenium.support.ui.WebDriverWait;
 import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.OutputType;
+import org.openqa.selenium.TakesScreenshot;
 
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
@@ -15,6 +17,7 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
@@ -249,7 +252,26 @@ public class TwitterBot {
 
     // ===================== Cookie 管理 =====================
 
-    public enum LoginResult { SUCCESS, NEEDS_2FA, FAILED }
+    public enum LoginResult { SUCCESS, NEEDS_2FA, NEEDS_SMS, FAILED }
+
+    /** x.com のログインページを開く（手動ログイン用） */
+    public void openLoginPage() throws Exception {
+        ensureAlive();
+        injectAntiDetection();
+        driver.get("https://x.com/i/flow/login");
+        Thread.sleep(2000);
+        dismissCookieConsent();
+    }
+
+    /** ホーム画面にいるかどうか（手動ログイン完了検知用） */
+    public boolean isLoggedIn() {
+        try {
+            String url = driver.getCurrentUrl();
+            return url != null && url.contains("/home");
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
     /**
      * 現在のブラウザセッションのCookieをJSON文字列として取得する
@@ -298,51 +320,206 @@ public class TwitterBot {
     }
 
     /**
-     * X.comへのログインを自動実行する
-     * @return ログイン結果（SUCCESS / NEEDS_2FA / FAILED）
+     * X.comへのログインを自動実行する（ボット検知回避 + SMS/2FA対応）
+     * @return SUCCESS / NEEDS_2FA / NEEDS_SMS / FAILED
      */
     public LoginResult loginAccount(String twitterUsername, String password) throws Exception {
         ensureAlive();
         log("ログイン開始: @" + twitterUsername);
+
+        // CDP で navigator.webdriver を隠蔽（ページ遷移前に設定）
+        injectAntiDetection();
+
         driver.get("https://x.com/i/flow/login");
         Thread.sleep(3000);
 
-        // ユーザー名入力
-        WebElement usernameInput = wait.until(ExpectedConditions.elementToBeClickable(
-                By.cssSelector("input[autocomplete='username']")));
+        // Cookie同意ダイアログを閉じる
+        dismissCookieConsent();
+
+        // ユーザー名入力フィールドを複数セレクタでフォールバック検索
+        WebElement usernameInput = findUsernameInput();
+        if (usernameInput == null) {
+            log("ユーザー名フィールド未検出 (URL=" + driver.getCurrentUrl() + ")");
+            return LoginResult.FAILED;
+        }
         usernameInput.clear();
         usernameInput.sendKeys(twitterUsername);
         humanDelay();
 
         // 「次へ」ボタン
-        WebElement nextBtn = wait.until(ExpectedConditions.elementToBeClickable(
-                By.xpath("//*[@role='button'][.//span[text()='次へ' or text()='Next']]")));
-        nextBtn.click();
+        try {
+            WebElement nextBtn = wait.until(ExpectedConditions.elementToBeClickable(
+                    By.xpath("//*[@role='button'][.//span[text()='次へ' or text()='Next']]")));
+            nextBtn.click();
+        } catch (Exception e) {
+            log("「次へ」ボタンが見つかりません: " + e.getMessage());
+            return LoginResult.FAILED;
+        }
         Thread.sleep(2500);
 
+        // 途中で「通常とは異なるログイン」チャレンジが入る場合がある（メール/電話番号確認）
+        LoginResult challenge = checkForChallenge(twitterUsername);
+        if (challenge != null) return challenge;
+
         // パスワード入力
-        WebElement passwordInput = wait.until(ExpectedConditions.elementToBeClickable(
-                By.cssSelector("input[type='password']")));
+        WebElement passwordInput = null;
+        try {
+            passwordInput = wait.until(ExpectedConditions.elementToBeClickable(
+                    By.cssSelector("input[type='password']")));
+        } catch (Exception e) {
+            String curUrl = driver.getCurrentUrl();
+            String src = driver.getPageSource();
+            log("パスワードフィールドが見つかりません。URL=" + curUrl);
+            log("ページ内容(先頭500文字): " + src.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").substring(0, Math.min(500, src.length())));
+            LoginResult ch = checkForChallenge(twitterUsername);
+            return ch != null ? ch : LoginResult.FAILED;
+        }
         passwordInput.sendKeys(password);
         humanDelay();
 
         // 「ログイン」ボタン
-        WebElement loginBtn = wait.until(ExpectedConditions.elementToBeClickable(
-                By.xpath("//*[@role='button'][.//span[text()='ログイン' or text()='Log in']]")));
-        loginBtn.click();
+        try {
+            WebElement loginBtn = wait.until(ExpectedConditions.elementToBeClickable(
+                    By.xpath("//*[@role='button'][.//span[text()='ログイン' or text()='Log in']]")));
+            loginBtn.click();
+        } catch (Exception e) {
+            log("ログインボタンが見つかりません: " + e.getMessage());
+            return LoginResult.FAILED;
+        }
         Thread.sleep(4000);
 
+        return checkLoginOutcome();
+    }
+
+    /** ログイン後の URL とページ内容から結果を判定する */
+    private LoginResult checkLoginOutcome() throws InterruptedException {
         String url = driver.getCurrentUrl();
-        log("ログイン後URL: " + url);
+        log("現在URL: " + url);
 
         if (url.contains("/home")) return LoginResult.SUCCESS;
 
         String src = driver.getPageSource();
+
+        // SMS認証（電話番号確認）
+        if (src.contains("phone") && (src.contains("confirmation_code") || src.contains("verify"))
+                || url.contains("phone_verification") || url.contains("challenge_type=VerificationCode")) {
+            log("SMS認証が要求されました");
+            return LoginResult.NEEDS_SMS;
+        }
+
+        // TOTP / メール 2FA
         if (src.contains("verification code") || src.contains("認証コード")
                 || src.contains("challenge") || url.contains("challenge")) {
             return LoginResult.NEEDS_2FA;
         }
+
         return LoginResult.FAILED;
+    }
+
+    /**
+     * 「通常とは異なるログイン」チャレンジ（メール/電話番号入力を求める画面）を検知する。
+     * 検知した場合は NEEDS_SMS / NEEDS_2FA を返し、それ以外は null を返す。
+     */
+    private LoginResult checkForChallenge(String twitterUsername) {
+        try {
+            String src = driver.getPageSource();
+            String url = driver.getCurrentUrl();
+
+            // SMS / 電話番号確認
+            boolean isSms = url.contains("phone_verification")
+                    || url.contains("challenge_type=VerificationCode")
+                    || src.contains("ocfEnterTextTextInput")
+                    || src.contains("phone_number")
+                    || src.contains("confirmation_code")
+                    || (src.contains("phone") && src.contains("verify"))
+                    || src.contains("電話番号を入力")
+                    || src.contains("Enter your phone");
+            if (isSms) {
+                log("SMS/電話チャレンジ検知: " + url);
+                return LoginResult.NEEDS_SMS;
+            }
+
+            // 通常とは異なるログイン / メール確認 / その他チャレンジ
+            boolean isChallenge = url.contains("challenge")
+                    || url.contains("/account/access")
+                    || url.contains("ocf=true")
+                    || src.contains("unusual login")
+                    || src.contains("通常とは異なるログイン")
+                    || src.contains("Confirm your identity")
+                    || src.contains("本人確認")
+                    || src.contains("Enter your email")
+                    || src.contains("メールアドレスを入力")
+                    || src.contains("verification code")
+                    || src.contains("認証コード");
+            if (isChallenge) {
+                log("ログインチャレンジ検知(2FA/メール): " + url);
+                return LoginResult.NEEDS_2FA;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * CDP経由でボット検知を回避するスクリプトをページ読み込み前に注入する。
+     * navigator.webdriver を undefined にし、Chromium 特有の自動化フラグを隠蔽する。
+     */
+    private void injectAntiDetection() {
+        try {
+            String script =
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});\n" +
+                "window.chrome = { runtime: {} };\n" +
+                "Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});\n" +
+                "Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});";
+            ((ChromeDriver) driver).executeCdpCommand(
+                "Page.addScriptToEvaluateOnNewDocument",
+                Map.of("source", script));
+            log("Anti-detection スクリプトを注入しました");
+        } catch (Exception e) {
+            log("Anti-detection 注入失敗（無視）: " + e.getMessage());
+        }
+    }
+
+    /** 現在のブラウザ画面のスクリーンショットを PNG バイト列で返す */
+    public byte[] takeScreenshot() {
+        try {
+            return ((TakesScreenshot) driver).getScreenshotAs(OutputType.BYTES);
+        } catch (Exception e) {
+            log("スクリーンショット取得失敗: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Cookie同意ダイアログが出ていれば閉じる（出ていなければ何もしない） */
+    private void dismissCookieConsent() {
+        try {
+            WebDriverWait shortWait = new WebDriverWait(driver, Duration.ofSeconds(5));
+            // X.com の "Refuse non-essential cookies" / "同意しない" ボタン
+            WebElement refuseBtn = shortWait.until(ExpectedConditions.elementToBeClickable(
+                    By.xpath("//*[@role='button'][.//span[contains(text(),'Refuse') or contains(text(),'同意しない') or contains(text(),'Decline')]]")));
+            refuseBtn.click();
+            log("Cookie同意ダイアログを閉じました");
+            Thread.sleep(1500);
+        } catch (Exception ignored) {
+            // ダイアログなし — 正常
+        }
+    }
+
+    /** ユーザー名入力フィールドを複数セレクタでフォールバック検索する */
+    private WebElement findUsernameInput() {
+        String[] selectors = {
+            "input[autocomplete='username']",
+            "input[name='text']",
+            "input[type='text']",
+        };
+        for (String sel : selectors) {
+            try {
+                WebDriverWait w = new WebDriverWait(driver, Duration.ofSeconds(15));
+                WebElement el = w.until(ExpectedConditions.elementToBeClickable(By.cssSelector(sel)));
+                log("ユーザー名フィールド検出: " + sel);
+                return el;
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     /**
@@ -362,6 +539,65 @@ public class TwitterBot {
 
         String url = driver.getCurrentUrl();
         log("2FA後URL: " + url);
+        return url.contains("/home") ? LoginResult.SUCCESS : LoginResult.FAILED;
+    }
+
+    /**
+     * SMS認証コードを入力してログインを完了する。
+     * submit2FA と同じフォームを使うが、SMS検証フォームにも対応するため
+     * 複数セレクタでフォールバックする。
+     */
+    public LoginResult submitSmsCode(String code) throws Exception {
+        String[] inputSelectors = {
+            "input[data-testid='ocfEnterTextTextInput']",
+            "input[name='verfication_code']",
+            "input[name='challenge_response']",
+            "input[type='text']",
+        };
+        WebElement codeInput = null;
+        for (String sel : inputSelectors) {
+            try {
+                codeInput = new WebDriverWait(driver, Duration.ofSeconds(8))
+                        .until(ExpectedConditions.elementToBeClickable(By.cssSelector(sel)));
+                log("SMS入力フィールド検出: " + sel);
+                break;
+            } catch (Exception ignored) {}
+        }
+        if (codeInput == null) {
+            log("SMS入力フィールドが見つかりません");
+            return LoginResult.FAILED;
+        }
+        codeInput.clear();
+        codeInput.sendKeys(code);
+        humanDelay();
+
+        // 送信ボタン（複数パターン）
+        String[] btnSelectors = {
+            "[data-testid='ocfEnterTextNextButton']",
+            "[data-testid='LoginForm_Login_Button']",
+        };
+        boolean clicked = false;
+        for (String sel : btnSelectors) {
+            try {
+                new WebDriverWait(driver, Duration.ofSeconds(5))
+                        .until(ExpectedConditions.elementToBeClickable(By.cssSelector(sel))).click();
+                clicked = true;
+                break;
+            } catch (Exception ignored) {}
+        }
+        if (!clicked) {
+            // XPath fallback
+            try {
+                wait.until(ExpectedConditions.elementToBeClickable(
+                        By.xpath("//*[@role='button'][.//span[text()='次へ' or text()='Next' or text()='Verify']]"))).click();
+            } catch (Exception e) {
+                log("送信ボタンが見つかりません: " + e.getMessage());
+                return LoginResult.FAILED;
+            }
+        }
+        Thread.sleep(4000);
+        String url = driver.getCurrentUrl();
+        log("SMS認証後URL: " + url);
         return url.contains("/home") ? LoginResult.SUCCESS : LoginResult.FAILED;
     }
 

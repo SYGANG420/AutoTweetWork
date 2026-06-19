@@ -66,6 +66,9 @@ public class Database {
                         saved_at  TEXT DEFAULT (datetime('now','localtime'))
                     )
                     """);
+            // Migration: 既存DBへ auth_token / ct0 カラムを追加
+            try { stmt.execute("ALTER TABLE account_cookies ADD COLUMN auth_token TEXT"); } catch (SQLException ignored) {}
+            try { stmt.execute("ALTER TABLE account_cookies ADD COLUMN ct0 TEXT"); } catch (SQLException ignored) {}
         } catch (SQLException e) {
             System.err.println("[DB] テーブル作成エラー: " + e.getMessage());
         }
@@ -316,12 +319,15 @@ public class Database {
 
     /** 保存済みアカウント一覧を返す */
     public List<AccountRecord> listAccounts() {
-        String sql = "SELECT username, saved_at FROM account_cookies ORDER BY saved_at DESC";
+        String sql = "SELECT username, saved_at, (auth_token IS NOT NULL AND auth_token != '') AS has_token FROM account_cookies ORDER BY saved_at DESC";
         List<AccountRecord> list = new ArrayList<>();
         try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
-                list.add(new AccountRecord(rs.getString("username"), rs.getString("saved_at")));
+                list.add(new AccountRecord(
+                        rs.getString("username"),
+                        rs.getString("saved_at"),
+                        rs.getInt("has_token") == 1));
             }
         } catch (SQLException e) {
             System.err.println("[DB] アカウント一覧取得エラー: " + e.getMessage());
@@ -329,7 +335,51 @@ public class Database {
         return list;
     }
 
-    public record AccountRecord(String username, String savedAt) {}
+    public record AccountRecord(String username, String savedAt, boolean hasToken) {}
+
+    /** auth_token と ct0 を保存（UPSERT） */
+    public void saveTokens(String username, String authToken, String ct0) {
+        try (Connection conn = connect()) {
+            // 行が存在しなければプレースホルダを挿入
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT OR IGNORE INTO account_cookies(username, cookies) VALUES(?, '')")) {
+                ps.setString(1, username);
+                ps.executeUpdate();
+            }
+            // トークンを更新
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE account_cookies SET auth_token=?, ct0=?, saved_at=datetime('now','localtime') WHERE username=?")) {
+                ps.setString(1, authToken);
+                ps.setString(2, ct0);
+                ps.setString(3, username);
+                ps.executeUpdate();
+            }
+            System.out.println("[DB] Token保存: @" + username);
+        } catch (SQLException e) {
+            System.err.println("[DB] Token保存エラー: " + e.getMessage());
+        }
+    }
+
+    /** auth_token と ct0 を読み込む（存在しない場合は null） */
+    public TokenRecord loadTokens(String username) {
+        String sql = "SELECT auth_token, ct0 FROM account_cookies WHERE username=?";
+        try (Connection conn = connect(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, username);
+            ResultSet rs = ps.executeQuery();
+            if (rs.next()) {
+                String auth = rs.getString("auth_token");
+                String ct0  = rs.getString("ct0");
+                if (auth != null && !auth.isBlank() && ct0 != null && !ct0.isBlank()) {
+                    return new TokenRecord(auth, ct0);
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("[DB] Token読込エラー: " + e.getMessage());
+        }
+        return null;
+    }
+
+    public record TokenRecord(String authToken, String ct0) {}
 
     private Connection connect() throws SQLException {
         return DriverManager.getConnection(DB_URL);

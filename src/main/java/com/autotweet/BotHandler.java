@@ -45,6 +45,8 @@ public class BotHandler {
     private final VncManager vncManager = new VncManager();
 
     private final ConcurrentHashMap<Long, ConversationSession> sessions = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> knownChatIds = ConcurrentHashMap.newKeySet();
+    private volatile long lastTokenExpiryNotifMs = 0;
 
     public BotHandler(String token, String botUsername, java.util.Set<Long> allowedChatIds,
                       TwitterBot twitterBot, Database db) {
@@ -59,7 +61,7 @@ public class BotHandler {
         this.tweetScheduler  = new TweetScheduler(seleniumExecutor, twitterBot, db, this::sendMessage);
         this.banCheckService = BanCheckService.createProduction(db);
 
-        // Chrome keepalive: 5分ごとに生存確認。死んでいれば seleniumExecutor 上で再起動
+        // Chrome keepalive: 5分ごとに生存確認。死んでいれば再起動、生きていればトークン有効性を確認
         heartbeat.scheduleAtFixedRate(() ->
             seleniumExecutor.submit(() -> {
                 if (!twitterBot.isAlive()) {
@@ -69,6 +71,19 @@ public class BotHandler {
                         System.out.println("[Bot] [Heartbeat] Chrome再起動完了");
                     } catch (Exception e) {
                         System.err.println("[Bot] [Heartbeat] Chrome再起動失敗: " + e.getMessage());
+                    }
+                } else {
+                    // トークン切れ検知（1時間に1回まで通知）
+                    try {
+                        if (!twitterBot.checkSessionValid()) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastTokenExpiryNotifMs > 3_600_000L) {
+                                lastTokenExpiryNotifMs = now;
+                                notifyKnownChats("⚠️ Twitterセッション切れを検知しました。\n/set_token @username auth_token ct0 で再認証してください。");
+                            }
+                        }
+                    } catch (Exception e) {
+                        System.err.println("[Bot] [Heartbeat] セッション確認エラー: " + e.getMessage());
                     }
                 }
             }),
@@ -81,6 +96,7 @@ public class BotHandler {
                 sessions.put(chatId, restored);
                 System.out.println("[Bot] セッション復元: chatId=" + chatId + " state=" + restored.state);
             }
+            knownChatIds.add(chatId);
         });
     }
 
@@ -141,6 +157,7 @@ public class BotHandler {
 
         String text = rawText.trim().replaceAll("^<(.+)>$", "$1");
         System.out.println("[Bot] 受信 [" + chatId + "]: " + text);
+        knownChatIds.add(chatId);
 
         ConversationSession session = sessions.computeIfAbsent(chatId, id -> new ConversationSession());
 
@@ -184,7 +201,7 @@ public class BotHandler {
 
         } else if (text.equals("cancel_all_confirm")) {
             sendMenuMessage(chatId, "❌ 本当に全ての予約をキャンセルしますか？",
-                List.of(List.of(new String[]{"✅ キャンセルする", "cancel_all_do"},
+                List.of(List.<String[]>of(new String[]{"✅ キャンセルする", "cancel_all_do"},
                                 new String[]{"⬅️ 戻る",          "menu"})));
 
         } else if (text.equals("cancel_all_do") || text.equals("/cancel_all")) {
@@ -196,6 +213,36 @@ public class BotHandler {
             session.reset();
             session.state = ConversationSession.State.LOGIN_WAITING_USERNAME;
             sendCancelable(chatId, "🔑 新規ログイン\n\nログインするアカウントの @username を入力してください:");
+
+        } else if (text.equals("login_by_pass")) {
+            if (session.loginUsername == null || session.loginUsername.isEmpty()) {
+                showAccountsMenu(chatId);
+                return;
+            }
+            session.state = ConversationSession.State.LOGIN_WAITING_PASSWORD;
+            db.saveSession(chatId, session.serialize());
+            sendCancelable(chatId, "🔐 @" + session.loginUsername + " のパスワードを入力してください:");
+
+        } else if (text.equals("login_by_manual")) {
+            if (session.loginUsername == null || session.loginUsername.isEmpty()) {
+                showAccountsMenu(chatId);
+                return;
+            }
+            String manualUsername = session.loginUsername;
+            session.state = ConversationSession.State.LOGIN_WAITING_MANUAL;
+            db.saveSession(chatId, session.serialize());
+            sendMessage(chatId, "🌐 @" + manualUsername + " の手動ログインを準備中...");
+            seleniumExecutor.submit(() -> startManualLogin(chatId, manualUsername, session));
+
+        } else if (text.equals("login_by_cookie")) {
+            if (session.loginUsername == null || session.loginUsername.isEmpty()) {
+                showAccountsMenu(chatId);
+                return;
+            }
+            sendMessage(chatId,
+                "🍪 Cookie でログインする場合は以下のコマンドを送ってください:\n\n"
+                + "/set_token @" + session.loginUsername + " <auth_token> <ct0>\n\n"
+                + "auth_token と ct0 はブラウザの開発者ツール → Application → Cookies → twitter.com から取得できます。");
 
         } else if (text.startsWith("/login ")) {
             String username = text.substring(7).trim().replaceFirst("^@", "");
@@ -218,7 +265,7 @@ public class BotHandler {
         } else if (text.startsWith("logout_ask:")) {
             String username = text.substring(11);
             sendMenuMessage(chatId, "🗑 @" + username + " のCookieを削除しますか？",
-                List.of(List.of(new String[]{"✅ 削除する",   "logout_do:" + username},
+                List.of(List.<String[]>of(new String[]{"✅ 削除する",   "logout_do:" + username},
                                 new String[]{"⬅️ 戻る",       "accounts"})));
 
         } else if (text.startsWith("logout_do:")) {
@@ -242,6 +289,18 @@ public class BotHandler {
 
         } else if (text.equals("/ping")) {
             sendMessage(chatId, "Pong!");
+
+        } else if (text.startsWith("/set_token ")) {
+            String[] parts = text.substring(11).trim().split("\\s+", 3);
+            if (parts.length < 3) {
+                sendMessage(chatId, "⚠️ 使い方: /set_token @username auth_token ct0");
+            } else {
+                String uname = parts[0].replaceFirst("^@", "");
+                String authToken = parts[1];
+                String ct0 = parts[2];
+                sendMessage(chatId, "🔑 @" + uname + " のトークンでログイン中...");
+                seleniumExecutor.submit(() -> handleSetToken(chatId, uname, authToken, ct0));
+            }
 
         // X.com URL → 自動削除確認
         } else if (isTwitterUrl(text)) {
@@ -373,6 +432,39 @@ public class BotHandler {
                     session.reset();
                 } else {
                     sendMessage(chatId, "/confirm で確定、/cancel でキャンセルしてください。");
+                }
+            }
+
+            case LOGIN_WAITING_USERNAME -> {
+                String username = text.trim().replaceFirst("^@", "");
+                if (username.isEmpty()) {
+                    sendMessage(chatId, "⚠️ @username を入力してください:");
+                    return;
+                }
+                session.loginUsername = username;
+                session.state = ConversationSession.State.IDLE;
+                db.deleteSession(chatId);
+                // 保存済みトークンがあれば自動ログイン
+                Database.TokenRecord saved = db.loadTokens(username);
+                if (saved != null) {
+                    sendMessage(chatId, "🍪 @" + username + " の保存済みトークンでログイン中...");
+                    String u = username;
+                    seleniumExecutor.submit(() -> handleSetToken(chatId, u, saved.authToken(), saved.ct0()));
+                } else {
+                    sendMenuMessage(chatId,
+                        "🔑 @" + username + " のログイン方法を選択してください:",
+                        List.of(
+                            List.<String[]>of(
+                                new String[]{"🔐 パスワード", "login_by_pass"},
+                                new String[]{"🍪 Cookie (auth_token)", "login_by_cookie"}
+                            ),
+                            List.<String[]>of(
+                                new String[]{"🖥 手動ログイン (noVNC)", "login_by_manual"}
+                            ),
+                            List.<String[]>of(
+                                new String[]{"⬅️ 戻る", "accounts"}
+                            )
+                        ));
                 }
             }
 
@@ -560,30 +652,35 @@ public class BotHandler {
     private void showMainMenu(long chatId) {
         sendMenuMessage(chatId, "🤖 AutoTweetWork — メニュー",
             List.of(
-                List.of(new String[]{"📅 一括スケジュール", "batch"},
+                List.<String[]>of(new String[]{"📅 一括スケジュール", "batch"},
                         new String[]{"🐦 即時投稿",         "tweet"}),
-                List.of(new String[]{"📊 ステータス",       "status"},
+                List.<String[]>of(new String[]{"📊 ステータス",       "status"},
                         new String[]{"📋 予約一覧",         "list"}),
-                List.of(new String[]{"🔑 アカウント管理",   "accounts"},
+                List.<String[]>of(new String[]{"🔑 アカウント管理",   "accounts"},
                         new String[]{"🕵️ シャドウBANチェック", "shadowban"}),
-                List.of(new String[]{"❌ 全予約キャンセル", "cancel_all_confirm"})
+                List.<String[]>of(new String[]{"❌ 全予約キャンセル", "cancel_all_confirm"})
             ));
+    }
+
+    private void sendCancelable(long chatId, String text) {
+        sendMenuMessage(chatId, text,
+            List.of(List.<String[]>of(new String[]{"❌ キャンセル", "/cancel"})));
     }
 
     private void showAccountsMenu(long chatId) {
         List<Database.AccountRecord> accounts = db.listAccounts();
         List<List<String[]>> rows = new java.util.ArrayList<>();
 
-        rows.add(List.of(new String[]{"➕ 新規ログイン", "login_new"}));
+        rows.add(List.<String[]>of(new String[]{"➕ 新規ログイン", "login_new"}));
 
         for (Database.AccountRecord a : accounts) {
-            rows.add(List.of(
+            rows.add(List.<String[]>of(
                 new String[]{"🔄 @" + a.username(), "switch:" + a.username()},
                 new String[]{"🗑 削除",             "logout_ask:" + a.username()}
             ));
         }
 
-        rows.add(List.of(new String[]{"⬅️ メニューへ戻る", "menu"}));
+        rows.add(List.<String[]>of(new String[]{"⬅️ メニューへ戻る", "menu"}));
 
         String header = accounts.isEmpty()
                 ? "🔑 アカウント管理\n\n保存済みアカウントはありません。"
@@ -593,27 +690,38 @@ public class BotHandler {
     }
 
     private void startManualLogin(long chatId, String username, ConversationSession session) {
+        CleanBrowserLogin cleanBrowser = new CleanBrowserLogin(username);
         try {
-            twitterBot.openLoginPage();
+            // Selenium Chrome ではなく素の Chrome でログインページを開く
+            // → $cdc_ 変数や navigator.webdriver が存在しないため Twitter に検知されない
+            cleanBrowser.start();
             String vncUrl = vncManager.start();
             sendMessage(chatId,
                 "🖥 ブラウザでURLを開いてTwitterにログインしてください:\n\n"
                 + vncUrl + "\n\n"
+                + "⚠️ ボット検知を避けるため通常の Chrome で起動しています。\n"
                 + "ログイン完了後、自動でCookieを保存します。\n"
                 + "（タイムアウト: 10分）");
 
-            // バックグラウンドで /home を監視
+            // バックグラウンドで /home を監視（CDP でポーリング）
+            CleanBrowserLogin ref = cleanBrowser;
             Thread watcher = new Thread(() -> {
                 long deadline = System.currentTimeMillis() + 10 * 60 * 1000L;
                 while (System.currentTimeMillis() < deadline) {
                     try { Thread.sleep(3000); } catch (InterruptedException e) { break; }
-                    if (twitterBot.isLoggedIn()) {
+                    String[] cookies = ref.tryExtractCookies();
+                    if (cookies != null) {
+                        String authToken = cookies[0];
+                        String ct0 = cookies[1];
+                        db.saveTokens(username, authToken, ct0);
+                        // Selenium Chrome にもクッキーを注入して切り替え完了
                         try {
-                            String cookiesJson = twitterBot.getCookiesJson();
-                            db.saveCookies(username, cookiesJson);
+                            twitterBot.loginWithToken(username, authToken, ct0);
+                            db.saveCookies(username, twitterBot.getCookiesJson());
                         } catch (Exception e) {
-                            System.err.println("[Login] Cookie保存失敗: " + e.getMessage());
+                            System.err.println("[Login] Selenium Cookie注入失敗: " + e.getMessage());
                         }
+                        ref.stop();
                         vncManager.stop();
                         session.reset();
                         db.deleteSession(chatId);
@@ -623,6 +731,7 @@ public class BotHandler {
                     }
                 }
                 // タイムアウト
+                ref.stop();
                 vncManager.stop();
                 session.reset();
                 db.deleteSession(chatId);
@@ -633,9 +742,10 @@ public class BotHandler {
             watcher.start();
 
         } catch (Exception e) {
+            cleanBrowser.stop();
             vncManager.stop();
             session.reset();
-            sendMessage(chatId, "❌ VNC起動エラー: " + e.getMessage());
+            sendMessage(chatId, "❌ ブラウザ起動エラー: " + e.getMessage());
         }
     }
 
@@ -649,24 +759,40 @@ public class BotHandler {
         int i = 1;
         for (Database.AccountRecord a : accounts) {
             sb.append(i++).append(". @").append(a.username())
+              .append(a.hasToken() ? " 🔑" : "")
               .append("\n   保存日時: ").append(a.savedAt()).append("\n\n");
         }
-        sb.append("切り替え: /switch @username\n削除: /logout @username");
+        sb.append("切り替え: /switch @username\n削除: /logout @username\nトークン設定: /set_token @username auth_token ct0");
         sendMessage(chatId, sb.toString().trim());
     }
 
     private void handleSwitch(long chatId, String username) {
         String cookiesJson = db.loadCookies(username);
-        if (cookiesJson == null) {
-            sendMessage(chatId, "❌ @" + username + " のCookieが見つかりません。\n/login @" + username + " でログインしてください。");
+        // Cookie がなければ保存済みトークンで自動ログイン
+        if (cookiesJson == null || cookiesJson.isBlank()) {
+            Database.TokenRecord saved = db.loadTokens(username);
+            if (saved != null) {
+                sendMessage(chatId, "🍪 @" + username + " の保存済みトークンでログイン中...");
+                handleSetToken(chatId, username, saved.authToken(), saved.ct0());
+            } else {
+                sendMessage(chatId, "❌ @" + username + " のCookieが見つかりません。\n/login @" + username + " でログインしてください。");
+            }
             return;
         }
         try {
             twitterBot.applyCookies(cookiesJson);
             String currentUrl = twitterBot.getDriver().getCurrentUrl();
             if (currentUrl.contains("/login") || currentUrl.contains("/i/flow")) {
-                sendMessage(chatId, "⚠️ @" + username + " のCookieが無効です。\n/login @" + username + " で再ログインしてください。");
+                // Cookie 無効 → 保存済みトークンにフォールバック
+                Database.TokenRecord saved = db.loadTokens(username);
+                if (saved != null) {
+                    sendMessage(chatId, "🔄 Cookieが無効。保存済みトークンで再ログイン中...");
+                    handleSetToken(chatId, username, saved.authToken(), saved.ct0());
+                } else {
+                    sendMessage(chatId, "⚠️ @" + username + " のCookieが無効です。\n/set_token か /login で再ログインしてください。");
+                }
             } else {
+                twitterBot.setUsername(username);
                 sendMessage(chatId, "✅ @" + username + " に切り替えました。");
             }
         } catch (Exception e) {
@@ -685,12 +811,36 @@ public class BotHandler {
 
     private void handleShadowBan(long chatId) {
         try {
-            BanCheckContext ctx = new BanCheckContext(
-                    twitterBot.getUsername(), null, twitterBot.getDriver());
-            BanCheckResult result = banCheckService.check(ctx);
-            sendMessage(chatId, banCheckService.formatNotification(result));
+            String username = twitterBot.getUsername();
+            ExternalShadowBanChecker checker = new ExternalShadowBanChecker(twitterBot.getDriver());
+            ExternalShadowBanChecker.Result result = checker.check(username);
+            sendMessage(chatId, result.formatNotification(username));
         } catch (Exception e) {
             sendMessage(chatId, "❌ チェックエラー: " + e.getMessage());
+        }
+    }
+
+    private void handleSetToken(long chatId, String username, String authToken, String ct0) {
+        try {
+            TwitterBot.LoginResult result = twitterBot.loginWithToken(username, authToken, ct0);
+            if (result == TwitterBot.LoginResult.SUCCESS) {
+                db.saveTokens(username, authToken, ct0);
+                db.saveCookies(username, twitterBot.getCookiesJson());
+                lastTokenExpiryNotifMs = 0; // 通知クールダウンをリセット
+                twitterBot.setUsername(username);
+                sendMessage(chatId, "✅ @" + username + " トークンログイン成功！\nCookieを保存しました。");
+            } else {
+                sendMessage(chatId, "❌ トークンが無効です。\nauth_token と ct0 を再確認してください。\n\n取得方法: ブラウザの開発者ツール → Application → Cookies → x.com");
+            }
+        } catch (Exception e) {
+            sendMessage(chatId, "❌ トークンログインエラー: " + e.getMessage());
+        }
+    }
+
+    private void notifyKnownChats(String message) {
+        java.util.Set<Long> targets = knownChatIds.isEmpty() ? allowedChatIds : knownChatIds;
+        for (long cid : targets) {
+            sendMessage(cid, message);
         }
     }
 
@@ -708,7 +858,8 @@ public class BotHandler {
                 + "\n🔑 アカウント管理\n"
                 + "/accounts              — 保存済みアカウント一覧\n"
                 + "/switch @username      — アカウント切り替え\n"
-                + "/login @username       — 新規ログイン後Cookie保存\n"
+                + "/set_token @username auth_token ct0  — Cookie注入ログイン\n"
+                + "/login @username       — 手動ログイン後Cookie保存\n"
                 + "/logout @username      — Cookie削除\n"
                 + "\n/help                  — このメッセージ\n\n"
                 + "💡 X.comのURLを送ると削除確認\n"
@@ -856,7 +1007,7 @@ public class BotHandler {
     private void sendMessageWithKeyboard(long chatId, String text,
                                          String confirmData, String cancelData) {
         sendMenuMessage(chatId, text,
-                List.of(List.of(new String[]{"✅ 確定", confirmData},
+                List.of(List.<String[]>of(new String[]{"✅ 確定", confirmData},
                                 new String[]{"❌ キャンセル", cancelData})));
     }
 
@@ -921,55 +1072,61 @@ public class BotHandler {
             long updateId = parseLong(json, updateStart + "\"update_id\":".length());
             if (updateId > maxId) maxId = updateId;
 
-            // --- chatId: "chat"."id" （message / callback_query.message.chat 両方で共通）
-            int chatIdIdx = json.indexOf("\"chat\"", updateStart);
             long chatId = 0;
-            if (chatIdIdx > 0) {
-                int idIdx = json.indexOf("\"id\"", chatIdIdx);
-                if (idIdx > 0) chatId = parseLong(json, idIdx + "\"id\":".length());
-            }
-
-            // --- message の "text"
             String text = null;
-            int textIdx = json.indexOf("\"text\"", updateStart);
-            if (textIdx > 0) {
-                int q1 = json.indexOf('"', textIdx + "\"text\":".length());
-                if (q1 > 0) {
-                    int q2 = findClosingQuote(json, q1 + 1);
-                    if (q2 > q1) text = unescapeJson(json.substring(q1 + 1, q2));
-                }
-            }
-
-            // --- callback_query: "data" フィールドを text として扱う
             String callbackQueryId = null;
-            if (text == null) {
-                int cbqIdx = json.indexOf("\"callback_query\"", updateStart);
-                if (cbqIdx > 0) {
-                    // callback_query の id（文字列値）
-                    int cbqIdIdx = json.indexOf("\"id\"", cbqIdx);
-                    if (cbqIdIdx > 0) {
-                        int q1 = json.indexOf('"', cbqIdIdx + "\"id\":".length());
-                        if (q1 > 0) {
-                            int q2 = findClosingQuote(json, q1 + 1);
-                            if (q2 > q1) callbackQueryId = json.substring(q1 + 1, q2);
-                        }
+
+            // --- callback_query を優先してチェック（inline button の場合）
+            int cbqIdx = json.indexOf("\"callback_query\"", updateStart);
+            if (cbqIdx > 0) {
+                // callback_query.id
+                int cbqIdIdx = json.indexOf("\"id\"", cbqIdx);
+                if (cbqIdIdx > 0) {
+                    int q1 = json.indexOf('"', cbqIdIdx + "\"id\":".length());
+                    if (q1 > 0) {
+                        int q2 = findClosingQuote(json, q1 + 1);
+                        if (q2 > q1) callbackQueryId = json.substring(q1 + 1, q2);
                     }
-                    // callback_query.data → text として使用
-                    int dataIdx = json.indexOf("\"data\"", cbqIdx);
-                    if (dataIdx > 0) {
-                        int q1 = json.indexOf('"', dataIdx + "\"data\":".length());
-                        if (q1 > 0) {
-                            int q2 = findClosingQuote(json, q1 + 1);
-                            if (q2 > q1) text = unescapeJson(json.substring(q1 + 1, q2));
-                        }
+                }
+                // callback_query.data → コマンドとして使用
+                int dataIdx = json.indexOf("\"data\"", cbqIdx);
+                if (dataIdx > 0) {
+                    int q1 = json.indexOf('"', dataIdx + "\"data\":".length());
+                    if (q1 > 0) {
+                        int q2 = findClosingQuote(json, q1 + 1);
+                        if (q2 > q1) text = unescapeJson(json.substring(q1 + 1, q2));
                     }
-                    // chatId が取れていない場合は callback_query.from.id から補完
-                    if (chatId == 0) {
-                        int fromIdx = json.indexOf("\"from\"", cbqIdx);
-                        if (fromIdx > 0) {
-                            int idIdx = json.indexOf("\"id\"", fromIdx);
-                            if (idIdx > 0) chatId = parseLong(json, idIdx + "\"id\":".length());
-                        }
+                }
+                // callback_query.message.chat.id から chatId を取得
+                int msgIdx = json.indexOf("\"message\"", cbqIdx);
+                if (msgIdx > 0) {
+                    int chatIdx = json.indexOf("\"chat\"", msgIdx);
+                    if (chatIdx > 0) {
+                        int idIdx = json.indexOf("\"id\"", chatIdx);
+                        if (idIdx > 0) chatId = parseLong(json, idIdx + "\"id\":".length());
+                    }
+                }
+                // chatId が取れない場合は callback_query.from.id から補完
+                if (chatId == 0) {
+                    int fromIdx = json.indexOf("\"from\"", cbqIdx);
+                    if (fromIdx > 0) {
+                        int idIdx = json.indexOf("\"id\"", fromIdx);
+                        if (idIdx > 0) chatId = parseLong(json, idIdx + "\"id\":".length());
+                    }
+                }
+            } else {
+                // --- 通常メッセージの処理
+                int chatIdIdx = json.indexOf("\"chat\"", updateStart);
+                if (chatIdIdx > 0) {
+                    int idIdx = json.indexOf("\"id\"", chatIdIdx);
+                    if (idIdx > 0) chatId = parseLong(json, idIdx + "\"id\":".length());
+                }
+                int textIdx = json.indexOf("\"text\"", updateStart);
+                if (textIdx > 0) {
+                    int q1 = json.indexOf('"', textIdx + "\"text\":".length());
+                    if (q1 > 0) {
+                        int q2 = findClosingQuote(json, q1 + 1);
+                        if (q2 > q1) text = unescapeJson(json.substring(q1 + 1, q2));
                     }
                 }
             }

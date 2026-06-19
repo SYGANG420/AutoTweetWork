@@ -31,7 +31,7 @@ public class TwitterBot {
     private WebDriver driver;           // reconnect で差し替えるため非final
     private WebDriverWait wait;
     private WebDriverWait waitShort;    // 5秒の短いタイムアウト
-    private final String username;
+    private volatile String username;
     private final String profilePath;   // Chrome 再起動用
     private final Random random = new Random();
 
@@ -101,11 +101,11 @@ public class TwitterBot {
                 "X.com にログインされていません。\nURL: " + currentUrl);
         }
 
-        // ツイート作成ボタン（サイドバー）
+        // ツイート作成ボタン（JS クリックで overlay による click intercepted を回避）
         WebElement composeBtn = waitClickable("[data-testid='SideNav_NewTweet_Button']");
         humanDelay();
-        composeBtn.click();
-        log("ツイート作成ボタンをクリック");
+        ((JavascriptExecutor) driver).executeScript("arguments[0].click();", composeBtn);
+        log("ツイート作成ボタンをクリック（JSクリック）");
         screenshot("01_after_compose_click");
 
         // テキストエリアが出るまで待機
@@ -295,6 +295,47 @@ public class TwitterBot {
         sb.append("]");
         log("Cookie取得: " + cookies.size() + " 件");
         return sb.toString();
+    }
+
+    /**
+     * auth_token と ct0 クッキーを直接注入してログインする。
+     * Seleniumによるフォームログインを使わずセッションを確立する。
+     * @return SUCCESS / FAILED
+     */
+    public LoginResult loginWithToken(String username, String authToken, String ct0) throws Exception {
+        ensureAlive();
+        log("トークンログイン開始: @" + username);
+        injectAntiDetection();
+        driver.get("https://x.com");
+        Thread.sleep(1500);
+        driver.manage().deleteAllCookies();
+
+        driver.manage().addCookie(new Cookie.Builder("auth_token", authToken)
+                .domain(".x.com").path("/").isSecure(true).isHttpOnly(true).build());
+        driver.manage().addCookie(new Cookie.Builder("ct0", ct0)
+                .domain(".x.com").path("/").isSecure(true).build());
+
+        driver.navigate().to("https://x.com/home");
+        Thread.sleep(3000);
+
+        String url = driver.getCurrentUrl();
+        if (url != null && url.contains("/home")) {
+            log("トークンログイン成功: @" + username);
+            return LoginResult.SUCCESS;
+        }
+        log("トークンログイン失敗 — URL: " + url);
+        return LoginResult.FAILED;
+    }
+
+    /**
+     * x.com/home へナビゲートしてセッションが有効かどうかを確認する。
+     * ハートビートから seleniumExecutor 上で呼ばれる。
+     */
+    public boolean checkSessionValid() throws Exception {
+        driver.get("https://x.com/home");
+        Thread.sleep(2000);
+        String url = driver.getCurrentUrl();
+        return url != null && url.contains("/home");
     }
 
     /**
@@ -651,8 +692,9 @@ public class TwitterBot {
         }
     }
 
-    public WebDriver getDriver()  { return driver; }
+    public WebDriver getDriver()   { return driver; }
     public String    getUsername() { return username; }
+    public void      setUsername(String u) { this.username = u; }
 
     // ===================== 内部レコード =====================
 

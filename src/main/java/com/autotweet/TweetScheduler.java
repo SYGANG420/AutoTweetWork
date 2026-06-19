@@ -89,8 +89,9 @@ public class TweetScheduler {
         List<ScheduledFuture<?>> futures = new ArrayList<>();
         int scheduled = 0;
 
+        // count 件ぴったり予約する（break 条件のバグによる過剰スケジュールを防止）
         LocalTime current = startTime;
-        while (true) {
+        for (int i = 0; i < count; i++) {
             LocalDateTime target = LocalDateTime.of(now.toLocalDate(), current);
             if (!target.isAfter(now.plusSeconds(30))) target = target.plusDays(1);
 
@@ -110,14 +111,7 @@ public class TweetScheduler {
             futures.add(future);
             scheduled++;
 
-            // 次スロットへ
             current = current.plusMinutes(intervalMinutes);
-            if (!current.isBefore(endTime) && !current.equals(endTime)) break;
-            if (current.equals(startTime)) break; // 24時間ラップ防止
-        }
-        // 終了時刻も含める
-        if (!current.equals(endTime) || futures.isEmpty()) {
-            // 終了時刻を追加（まだ追加されていない場合）
         }
 
         // Futures を登録（既存と結合）
@@ -158,7 +152,7 @@ public class TweetScheduler {
                 db.saveTweet(url, content);
                 notifier.accept(chatId, "✅ 投稿しました!\n" + url);
 
-                shadowBanCheck(chatId);
+                scheduleShadowBanCheck(chatId);
 
                 if (deleteAfterMinutes > 0) {
                     scheduler.schedule(() -> executeDelete(chatId, url, null),
@@ -181,7 +175,7 @@ public class TweetScheduler {
                 db.markScheduledPosted(chatId, slotKey, url);
                 notifier.accept(chatId, "✅ 予約投稿: " + slotKey + "\n" + url);
 
-                shadowBanCheck(chatId);
+                scheduleShadowBanCheck(chatId);
 
                 if (deleteAfterMinutes > 0) {
                     scheduler.schedule(() -> executeDelete(chatId, url, slotKey),
@@ -209,13 +203,31 @@ public class TweetScheduler {
         });
     }
 
-    private void shadowBanCheck(long chatId) {
-        try {
-            TwitterBot.ShadowBanResult ban = twitterBot.checkShadowBan();
-            if (ban.hasBan()) notifier.accept(chatId, "⚠️ シャドウBAN検知:\n" + ban.summary());
-        } catch (Exception e) {
-            System.err.println("[Scheduler] シャドウBANチェックエラー: " + e.getMessage());
-        }
+    // ===================== シャドウBANチェック（投稿後4〜5分遅延） =====================
+
+    /**
+     * 投稿後4〜5分後にシャドウBANチェックを予約する。
+     * X新アルゴリズム（2025年5月〜）では投稿が検索に反映されるまで約3分かかるため、
+     * 余裕を持って4〜5分後に外部サイトでチェックする。
+     */
+    private void scheduleShadowBanCheck(long chatId) {
+        int delaySec = 240 + random.nextInt(61); // 4分〜5分のランダム
+        notifier.accept(chatId, "⏳ " + (delaySec / 60) + "分後にシャドウBANチェックを実行します...");
+        scheduler.schedule(() -> runShadowBanCheck(chatId), delaySec, TimeUnit.SECONDS);
+    }
+
+    private void runShadowBanCheck(long chatId) {
+        seleniumExecutor.submit(() -> {
+            try {
+                String username = twitterBot.getUsername();
+                notifier.accept(chatId, "🕵️ @" + username + " シャドウBANチェック中...");
+                ExternalShadowBanChecker checker = new ExternalShadowBanChecker(twitterBot.getDriver());
+                ExternalShadowBanChecker.Result result = checker.check(username);
+                notifier.accept(chatId, result.formatNotification(username));
+            } catch (Exception e) {
+                System.err.println("[Scheduler] シャドウBANチェックエラー: " + e.getMessage());
+            }
+        });
     }
 
     // ===================== Chrome 再接続ラッパー =====================

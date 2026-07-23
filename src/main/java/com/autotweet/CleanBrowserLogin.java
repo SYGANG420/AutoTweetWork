@@ -1,11 +1,15 @@
 package com.autotweet;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -18,37 +22,31 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class CleanBrowserLogin {
 
-    private static final int    DEBUG_PORT  = 9223;   // Selenium の 9222 と被らないポート
-    private static final String DISPLAY     = ":99";
-    private static final String CHROME_BIN  = "/opt/google/chrome/google-chrome";
+    private static final int DEBUG_PORT = 9223;   // Selenium の 9222 と被らないポート
 
     private Process chromeProcess;
-    private final String profilePath;
+    private final Path profilePath;
 
     public CleanBrowserLogin(String username) {
-        this.profilePath = "/tmp/clean-login-" + username.replaceAll("[^a-zA-Z0-9_-]", "_");
+        String dirName = "clean-login-" + username.replaceAll("[^a-zA-Z0-9_-]", "_");
+        this.profilePath = Path.of(System.getProperty("java.io.tmpdir"), dirName);
     }
 
     /** 素の Chrome をログインページで起動する */
     public void start() throws Exception {
         // 同ポートの残留プロセスを片付ける
-        new ProcessBuilder("pkill", "-f", "remote-debugging-port=" + DEBUG_PORT)
-                .start().waitFor(2, TimeUnit.SECONDS);
-        new ProcessBuilder("rm", "-rf", profilePath).start().waitFor(3, TimeUnit.SECONDS);
+        killByDebugPort();
+        deleteDirectoryRecursive(profilePath);
         Thread.sleep(1000);
 
         ProcessBuilder pb = new ProcessBuilder(
-                CHROME_BIN,
+                BrowserManager.resolveChromeBinary(),
                 "--user-data-dir=" + profilePath,
-                "--display=" + DISPLAY,
                 "--remote-debugging-port=" + DEBUG_PORT,
                 "--window-size=1280,900",
                 "--window-position=0,0",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
                 "--disable-extensions",
                 "--start-maximized",
                 "https://x.com/i/flow/login"
@@ -93,17 +91,39 @@ public class CleanBrowserLogin {
         if (chromeProcess != null && chromeProcess.isAlive()) {
             chromeProcess.destroyForcibly();
         }
-        try {
-            new ProcessBuilder("pkill", "-f", "remote-debugging-port=" + DEBUG_PORT)
-                    .start().waitFor(2, TimeUnit.SECONDS);
-        } catch (Exception ignored) {}
-        try {
-            new ProcessBuilder("rm", "-rf", profilePath)
-                    .start().waitFor(5, TimeUnit.SECONDS);
-        } catch (Exception ignored) {}
+        killByDebugPort();
+        deleteDirectoryRecursive(profilePath);
     }
 
     // ===================== private helpers =====================
+
+    /** リモートデバッグポートを使っている残留Chromeプロセスを終了する */
+    private void killByDebugPort() {
+        try {
+            if (isWindows()) {
+                new ProcessBuilder("powershell", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process -Filter \"CommandLine like '%remote-debugging-port="
+                                + DEBUG_PORT + "%'\" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+                        .start().waitFor(5, TimeUnit.SECONDS);
+            } else {
+                new ProcessBuilder("pkill", "-f", "remote-debugging-port=" + DEBUG_PORT)
+                        .start().waitFor(2, TimeUnit.SECONDS);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    private static void deleteDirectoryRecursive(Path dir) {
+        if (!Files.exists(dir)) return;
+        try (var paths = Files.walk(dir)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
 
     private String httpGet(HttpClient client, String url) {
         try {

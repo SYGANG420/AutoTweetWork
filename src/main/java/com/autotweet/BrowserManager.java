@@ -9,52 +9,21 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * Chrome プロファイル固定で WebDriver を生成する
+ * Chrome プロファイル固定で WebDriver を生成する（ローカルPC実行用）
  *
  * 安定起動・ボット検知回避のための対策:
- *  1. Xvfb 仮想ディスプレイ（DISPLAY=:99）で非ヘッドレス起動 — headless 検知を根本排除
- *  2. --disable-blink-features=AutomationControlled + excludeSwitches で webdriver フラグ除去
- *  3. useAutomationExtension=false で自動化拡張を無効化
- *  4. pkill + ロックファイル削除でプロファイル競合を防止
- *  5. exit_type を Normal に書き換えてセッション復元ダイアログを抑制
- *  6. 起動失敗時は最大 3 回リトライ
+ *  1. --disable-blink-features=AutomationControlled + excludeSwitches で webdriver フラグ除去
+ *  2. useAutomationExtension=false で自動化拡張を無効化
+ *  3. 既存プロセスの終了 + ロックファイル削除でプロファイル競合を防止
+ *  4. exit_type を Normal に書き換えてセッション復元ダイアログを抑制
+ *  5. 起動失敗時は最大 3 回リトライ
+ *
+ * Chrome / ChromeDriver のパスは Selenium Manager（Selenium 4組み込み）が自動検出する。
+ * 特殊なインストール先を使う場合のみ .env の CHROME_BINARY_PATH で上書き可能。
  */
 public class BrowserManager {
 
     private static final int REMOTE_DEBUG_PORT = 9222;
-    private static final String DISPLAY = ":99";
-
-    // Xvfb プロセス（JVM 終了時に一緒に終了させる）
-    private static Process xvfbProcess = null;
-
-    static {
-        System.setProperty("webdriver.chrome.driver", "/usr/local/bin/chromedriver");
-        startXvfb();
-    }
-
-    /** Xvfb 仮想ディスプレイを起動する（未起動の場合のみ） */
-    private static synchronized void startXvfb() {
-        try {
-            // 既に起動済みか確認
-            Process check = new ProcessBuilder("pgrep", "-f", "Xvfb " + DISPLAY).start();
-            check.waitFor();
-            if (check.exitValue() == 0) {
-                System.out.println("[Browser] Xvfb already running on " + DISPLAY);
-                return;
-            }
-            xvfbProcess = new ProcessBuilder(
-                    "/usr/bin/Xvfb", DISPLAY, "-screen", "0", "1440x900x24", "-ac", "+extension", "GLX")
-                    .redirectErrorStream(true)
-                    .start();
-            Thread.sleep(1500);
-            System.out.println("[Browser] Xvfb started on " + DISPLAY);
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                if (xvfbProcess != null) xvfbProcess.destroyForcibly();
-            }));
-        } catch (Exception e) {
-            System.err.println("[Browser] Xvfb 起動失敗（headless にフォールバック）: " + e.getMessage());
-        }
-    }
 
     public static ChromeDriver createDriver(String profilePath) {
         Exception lastException = null;
@@ -77,18 +46,47 @@ public class BrowserManager {
         throw new RuntimeException("[Browser] Chrome 起動に 3 回失敗しました", lastException);
     }
 
-    /** 非ログイン状態確認用のインコグニトドライバー（Xvfb使用） */
+    /** 非ログイン状態確認用のインコグニトドライバー */
     public static ChromeDriver createIncognitoDriver() {
         ChromeOptions options = buildOptions(null, true);
         options.addArguments("--incognito");
         return new ChromeDriver(options);
     }
 
+    /** インストール済みChromeの実行ファイルパスを解決する（CleanBrowserLogin などSelenium非経由の起動で使用） */
+    public static String resolveChromeBinary() {
+        String configured = Config.getChromeBinaryPath();
+        if (!configured.isBlank()) return configured;
+
+        if (isWindows()) {
+            String[] envVars = {"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"};
+            for (String envVar : envVars) {
+                String base = System.getenv(envVar);
+                if (base == null) continue;
+                Path candidate = Path.of(base, "Google", "Chrome", "Application", "chrome.exe");
+                if (Files.exists(candidate)) return candidate.toString();
+            }
+            throw new RuntimeException(
+                    "Chrome の実行ファイルが見つかりません。.env に CHROME_BINARY_PATH を設定してください。");
+        }
+        if (isMac()) {
+            String mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+            if (Files.exists(Path.of(mac))) return mac;
+            throw new RuntimeException(
+                    "Chrome の実行ファイルが見つかりません。.env に CHROME_BINARY_PATH を設定してください。");
+        }
+        return "/opt/google/chrome/google-chrome";
+    }
+
     // ===================== PRIVATE =====================
 
     private static ChromeOptions buildOptions(String profilePath, boolean incognito) {
         ChromeOptions options = new ChromeOptions();
-        options.setBinary("/opt/google/chrome/google-chrome");
+        try {
+            options.setBinary(resolveChromeBinary());
+        } catch (Exception e) {
+            System.out.println("[Browser] Chromeパス自動検出スキップ（Seleniumに任せます）: " + e.getMessage());
+        }
 
         if (profilePath != null) {
             options.addArguments("--user-data-dir=" + profilePath);
@@ -96,13 +94,7 @@ public class BrowserManager {
             options.addArguments("--remote-debugging-port=" + REMOTE_DEBUG_PORT);
         }
 
-        // ---- 表示設定（Xvfb使用で非ヘッドレス — headless 検知を排除） ----
-        options.addArguments("--display=" + DISPLAY);
-
         // ---- 安定起動フラグ ----
-        options.addArguments("--no-sandbox");
-        options.addArguments("--disable-gpu");
-        options.addArguments("--disable-dev-shm-usage");
         options.addArguments("--no-first-run");
         options.addArguments("--no-default-browser-check");
         options.addArguments("--disable-extensions");
@@ -118,20 +110,19 @@ public class BrowserManager {
         return options;
     }
 
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    private static boolean isMac() {
+        return System.getProperty("os.name", "").toLowerCase().contains("mac");
+    }
+
     /**
      * 既存のChromeプロセスを強制終了し、プロファイルのロックファイルを削除する
      */
     private static void killExistingChrome(String profilePath) {
-        System.out.println("[Browser] 既存のChromeプロセスを終了します...");
-        try {
-            new ProcessBuilder("pkill", "-f", "chrome")
-                    .start().waitFor();
-            new ProcessBuilder("pkill", "-f", "chromedriver")
-                    .start().waitFor();
-            Thread.sleep(3000);
-        } catch (Exception e) {
-            // プロセスが存在しない場合は無視
-        }
+        killExistingChrome();
 
         // ロックファイルを削除（SingletonLock 系 + Default/LOCK 系）
         String[] lockFiles = {
@@ -147,6 +138,22 @@ public class BrowserManager {
             }
         }
         System.out.println("[Browser] Chrome終了・ロック解除完了");
+    }
+
+    private static void killExistingChrome() {
+        System.out.println("[Browser] 既存のChromeプロセスを終了します...");
+        try {
+            if (isWindows()) {
+                new ProcessBuilder("taskkill", "/F", "/IM", "chrome.exe", "/T").start().waitFor();
+                new ProcessBuilder("taskkill", "/F", "/IM", "chromedriver.exe", "/T").start().waitFor();
+            } else {
+                new ProcessBuilder("pkill", "-f", "chrome").start().waitFor();
+                new ProcessBuilder("pkill", "-f", "chromedriver").start().waitFor();
+            }
+            Thread.sleep(3000);
+        } catch (Exception e) {
+            // プロセスが存在しない場合は無視
+        }
     }
 
     /**

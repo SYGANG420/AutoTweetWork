@@ -42,7 +42,6 @@ public class BotHandler {
     private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final BanCheckService banCheckService;
-    private final VncManager vncManager = new VncManager();
 
     private final ConcurrentHashMap<Long, ConversationSession> sessions = new ConcurrentHashMap<>();
     private final java.util.Set<Long> knownChatIds = ConcurrentHashMap.newKeySet();
@@ -695,10 +694,8 @@ public class BotHandler {
             // Selenium Chrome ではなく素の Chrome でログインページを開く
             // → $cdc_ 変数や navigator.webdriver が存在しないため Twitter に検知されない
             cleanBrowser.start();
-            String vncUrl = vncManager.start();
             sendMessage(chatId,
-                "🖥 ブラウザでURLを開いてTwitterにログインしてください:\n\n"
-                + vncUrl + "\n\n"
+                "🖥 このPC上にChromeウィンドウを開きました。そちらでTwitterにログインしてください。\n\n"
                 + "⚠️ ボット検知を避けるため通常の Chrome で起動しています。\n"
                 + "ログイン完了後、自動でCookieを保存します。\n"
                 + "（タイムアウト: 10分）");
@@ -722,7 +719,6 @@ public class BotHandler {
                             System.err.println("[Login] Selenium Cookie注入失敗: " + e.getMessage());
                         }
                         ref.stop();
-                        vncManager.stop();
                         session.reset();
                         db.deleteSession(chatId);
                         sendMessage(chatId, "✅ @" + username + " ログイン成功！\nCookieを保存しました。");
@@ -732,7 +728,6 @@ public class BotHandler {
                 }
                 // タイムアウト
                 ref.stop();
-                vncManager.stop();
                 session.reset();
                 db.deleteSession(chatId);
                 sendMessage(chatId, "⏰ タイムアウト（10分）。再度「新規ログイン」を押してください。");
@@ -743,7 +738,6 @@ public class BotHandler {
 
         } catch (Exception e) {
             cleanBrowser.stop();
-            vncManager.stop();
             session.reset();
             sendMessage(chatId, "❌ ブラウザ起動エラー: " + e.getMessage());
         }

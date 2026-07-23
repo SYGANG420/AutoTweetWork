@@ -15,6 +15,11 @@ public class Config {
         return get("CHROME_PROFILE_PATH", "C:/chrome-x-profile");
     }
 
+    /** 未指定ならBrowserManagerが自動検出する（空文字を返す） */
+    public static String getChromeBinaryPath() {
+        return get("CHROME_BINARY_PATH", "");
+    }
+
     public static String getTwitterUsername() {
         return get("TWITTER_USERNAME", "").replaceFirst("^@", "");
     }

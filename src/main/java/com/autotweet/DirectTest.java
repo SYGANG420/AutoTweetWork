@@ -3,6 +3,7 @@ package com.autotweet;
 import org.openqa.selenium.chrome.ChromeDriver;
 
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -147,7 +148,8 @@ public class DirectTest {
     private static String testPost(TwitterBot bot, Database db, String text) throws Exception {
         System.out.println("  投稿テキスト: [" + text + "]");
         try {
-            String url = bot.postTweet(text);
+            TwitterBot.TweetPostResult result = bot.postTweet(text);
+            String url = result.url();
             db.saveTweet(url, text);
             System.out.println("  投稿URL    : " + url);
             if (url != null && (url.contains("x.com") || url.contains("twitter.com"))) {
@@ -311,6 +313,8 @@ public class DirectTest {
         LocalTime end      = LocalTime.of(22, 0);
         int       interval = 15;
         String err = scheduler.scheduleBatch(chatId, start, end, interval,
+                fixedTimes(start, end, interval),
+                ConversationSession.BatchContentMode.MANUAL,
                 List.of("テスト"), 0);
 
         if (err != null && err.contains("上限")) {
@@ -337,6 +341,8 @@ public class DirectTest {
         int       interval = 60;
 
         String err = scheduler.scheduleBatch(chatId, start, end, interval,
+                fixedTimes(start, end, interval),
+                ConversationSession.BatchContentMode.MANUAL,
                 List.of("テストA", "テストB"), 0);
         if (err == null) {
             pass("T9-1 scheduleBatch 3件", "エラーなし");
@@ -367,7 +373,8 @@ public class DirectTest {
         String url = null;
         try {
             // 投稿（postTweet 内でプロファイルページに遷移済み）
-            url = bot.postTweet(text);
+            TwitterBot.TweetPostResult result = bot.postTweet(text);
+            url = result.url();
             db.saveTweet(url, text);
             System.out.println("  投稿URL: " + url);
 
@@ -441,7 +448,10 @@ public class DirectTest {
         String original = "不可視文字テスト用テキスト";
         String err = scheduler.scheduleBatch(chatId,
                 java.time.LocalTime.of(3, 0), java.time.LocalTime.of(3, 30),
-                30, List.of(original), 60);
+                30,
+                fixedTimes(java.time.LocalTime.of(3, 0), java.time.LocalTime.of(3, 30), 30),
+                ConversationSession.BatchContentMode.MANUAL,
+                List.of(original), 60);
         if (err != null) {
             fail("T12-2 scheduleBatch(ON)", "エラー: " + err);
         } else {
@@ -502,10 +512,10 @@ public class DirectTest {
             fail("T13-6 間隔:30→OK", "エラーが返った");
 
         // 削除時間バリデーション
-        if (BotHandler.validateDeleteTime("0") != null)
-            pass("T13-7 削除:0→エラー", "エラーメッセージ ✓");
+        if (BotHandler.validateDeleteTime("0") == null)
+            pass("T13-7 削除:0→OK", "null ✓");
         else
-            fail("T13-7 削除:0→エラー", "エラーにならなかった");
+            fail("T13-7 削除:0→OK", "エラーが返った");
 
         if (BotHandler.validateDeleteTime("abc") != null)
             pass("T13-8 削除:abc→エラー", "エラーメッセージ ✓");
@@ -548,36 +558,41 @@ public class DirectTest {
             fail("T14-2 内容:280文字→OK", "エラーが返った");
 
         // 間隔の境界値テスト
-        if (BotHandler.validateInterval("15") == null)
-            pass("T14-3 間隔:15→OK(下限)", "null ✓");
+        if (BotHandler.validateInterval("0") == null)
+            pass("T14-3 間隔:0→OK(ランダム)", "null ✓");
         else
-            fail("T14-3 間隔:15→OK(下限)", "エラーが返った");
+            fail("T14-3 間隔:0→OK(ランダム)", "エラーが返った");
+
+        if (BotHandler.validateInterval("15") == null)
+            pass("T14-4 間隔:15→OK(下限)", "null ✓");
+        else
+            fail("T14-4 間隔:15→OK(下限)", "エラーが返った");
 
         if (BotHandler.validateInterval("240") == null)
-            pass("T14-4 間隔:240→OK(上限)", "null ✓");
+            pass("T14-5 間隔:240→OK(上限)", "null ✓");
         else
-            fail("T14-4 間隔:240→OK(上限)", "エラーが返った");
+            fail("T14-5 間隔:240→OK(上限)", "エラーが返った");
 
         if (BotHandler.validateInterval("241") != null)
-            pass("T14-5 間隔:241→エラー(上限超)", "エラーメッセージ ✓");
+            pass("T14-6 間隔:241→エラー(上限超)", "エラーメッセージ ✓");
         else
-            fail("T14-5 間隔:241→エラー(上限超)", "エラーにならなかった");
+            fail("T14-6 間隔:241→エラー(上限超)", "エラーにならなかった");
 
         // 削除時間の境界値テスト
         if (BotHandler.validateDeleteTime("1") == null)
-            pass("T14-6 削除:1→OK(下限)", "null ✓");
+            pass("T14-7 削除:1→OK", "null ✓");
         else
-            fail("T14-6 削除:1→OK(下限)", "エラーが返った");
+            fail("T14-7 削除:1→OK", "エラーが返った");
 
         if (BotHandler.validateDeleteTime("1440") == null)
-            pass("T14-7 削除:1440→OK(上限)", "null ✓");
+            pass("T14-8 削除:1440→OK(上限)", "null ✓");
         else
-            fail("T14-7 削除:1440→OK(上限)", "エラーが返った");
+            fail("T14-8 削除:1440→OK(上限)", "エラーが返った");
 
         if (BotHandler.validateDeleteTime("1441") != null)
-            pass("T14-8 削除:1441→エラー(上限超)", "エラーメッセージ ✓");
+            pass("T14-9 削除:1441→エラー(上限超)", "エラーメッセージ ✓");
         else
-            fail("T14-8 削除:1441→エラー(上限超)", "エラーにならなかった");
+            fail("T14-9 削除:1441→エラー(上限超)", "エラーにならなかった");
     }
 
     // ===================== T15: 複数行コンテンツ分割なし =====================
@@ -592,7 +607,10 @@ public class DirectTest {
         // 改行含む1件を List.of() でそのまま渡す（分割しない）
         String err = scheduler.scheduleBatch(chatId,
                 java.time.LocalTime.of(3, 0), java.time.LocalTime.of(3, 30),
-                30, List.of(multiline), 60);
+                30,
+                fixedTimes(java.time.LocalTime.of(3, 0), java.time.LocalTime.of(3, 30), 30),
+                ConversationSession.BatchContentMode.MANUAL,
+                List.of(multiline), 60);
 
         if (err != null) {
             fail("T15-1 複数行スケジュール登録", "エラー: " + err);
@@ -644,6 +662,22 @@ public class DirectTest {
     private static void fail(String name, String msg) {
         failCount++;
         System.err.println("  ❌ [FAIL] " + name + ": " + msg);
+    }
+
+    private static List<LocalTime> fixedTimes(LocalTime start, LocalTime end, int intervalMinutes) {
+        List<LocalTime> times = new ArrayList<>();
+        int totalMinutes = end.toSecondOfDay() / 60 - start.toSecondOfDay() / 60;
+        if (totalMinutes <= 0) totalMinutes += 24 * 60;
+
+        int elapsed = 0;
+        times.add(start);
+        while (true) {
+            elapsed += intervalMinutes;
+            if (elapsed > totalMinutes) break;
+            times.add(start.plusMinutes(elapsed));
+            if (elapsed >= 24 * 60) break;
+        }
+        return times;
     }
 
     private static void assertEq(String label, int expected, int actual) {

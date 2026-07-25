@@ -47,7 +47,8 @@ public class InvisibleCharTest {
         String url = null;
         try {
             System.out.println("投稿中...");
-            url = bot.postTweet(tweetText);
+            TwitterBot.TweetPostResult result = bot.postTweet(tweetText);
+            url = result.url();
             db.saveTweet(url, tweetText);
             System.out.println("投稿URL: " + url);
             System.out.println();

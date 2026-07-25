@@ -14,14 +14,24 @@ public class ConversationSession {
     public enum State {
         IDLE,
         CONFIRMING,              // URL削除確認待ち
+        WAITING_TWEET_TEXT,      // ボタン起点の手入力投稿本文待ち
+        WAITING_ADD_ACCOUNT,     // ボタン起点のアカウント名待ち
+        WAITING_ADD_GREETING,    // ボタン起点の挨拶文待ち
+        WAITING_DELETE_URL,      // ボタン起点の削除URL待ち
 
         // ---- 一括スケジュールウィザード ----
         BATCH_WAITING_START,     // ① 開始時間待ち
         BATCH_WAITING_END,       // ② 終了時間待ち
         BATCH_WAITING_INTERVAL,  // ③ 投稿間隔待ち
         BATCH_WAITING_DELETE,    // ④ 削除時間待ち
+        BATCH_WAITING_CONTENT_MODE, // ⑤ 投稿内容モード待ち
         BATCH_WAITING_CONTENT,   // ⑤ 投稿内容待ち（複数行）
         BATCH_CONFIRMING         // ⑥ 確認待ち
+    }
+
+    public enum BatchContentMode {
+        MANUAL,
+        TEMPLATE
     }
 
     public State state = State.IDLE;
@@ -37,7 +47,9 @@ public class ConversationSession {
     public int batchIntervalMinutes;
     public int pendingIntervalMinutes; // 警告フロー用 一時保存
     public int batchDeleteAfterMinutes;
+    public BatchContentMode batchContentMode = BatchContentMode.MANUAL;
     public List<String> batchContents;
+    public List<LocalTime> batchScheduledTimes;
 
     public void reset() {
         state = State.IDLE;
@@ -49,7 +61,9 @@ public class ConversationSession {
         batchIntervalMinutes = 0;
         pendingIntervalMinutes = 0;
         batchDeleteAfterMinutes = 0;
+        batchContentMode = BatchContentMode.MANUAL;
         batchContents = null;
+        batchScheduledTimes = null;
     }
 
     /** 1件投稿の確認テキスト */
@@ -63,6 +77,9 @@ public class ConversationSession {
 
     /** 一括スケジュールの総件数 */
     public int calcBatchCount() {
+        if (batchScheduledTimes != null && !batchScheduledTimes.isEmpty()) {
+            return batchScheduledTimes.size();
+        }
         if (batchStartTime == null || batchEndTime == null || batchIntervalMinutes <= 0) return 0;
         long totalMinutes = java.time.temporal.ChronoUnit.MINUTES.between(batchStartTime, batchEndTime);
         if (totalMinutes <= 0) totalMinutes += 24L * 60;
@@ -73,18 +90,24 @@ public class ConversationSession {
     public String batchConfirmText() {
         int count = calcBatchCount();
         int patterns = batchContents != null ? batchContents.size() : 0;
+        String intervalText = batchIntervalMinutes == 0
+                ? "15〜25分ランダム"
+                : batchIntervalMinutes + "分ごと";
+        String contentText = batchContentMode == BatchContentMode.TEMPLATE
+                ? "/postと同じ自動組み立て"
+                : patterns + " パターンをランダムで使用";
         return "以下の内容で予約します：\n\n"
                 + "⏰ " + batchStartTime + "〜" + batchEndTime
-                + "（" + batchIntervalMinutes + "分ごと）\n"
+                + "（" + intervalText + "）\n"
                 + "📊 合計 " + count + " 件\n"
                 + "🗑 各投稿 " + (batchDeleteAfterMinutes > 0 ? batchDeleteAfterMinutes + "分後に削除" : "削除しない") + "\n"
-                + "📝 " + patterns + " パターンをランダムで使用\n\n"
+                + "📝 " + contentText + "\n\n"
                 + "/confirm で確定  /cancel でキャンセル";
     }
 
     /**
      * セッションを文字列にシリアライズ（SQLite 保存用）
-     * フォーマット: STATE|scheduledTime|deleteAfterMinutes|tweetContent(B64)|batchStartTime|batchEndTime|batchIntervalMinutes|pendingIntervalMinutes|batchDeleteAfterMinutes|batchContents(B64,B64,...)
+     * フォーマット: STATE|scheduledTime|deleteAfterMinutes|tweetContent(B64)|batchStartTime|batchEndTime|batchIntervalMinutes|pendingIntervalMinutes|batchDeleteAfterMinutes|batchContents(B64,B64,...)|batchContentMode|batchScheduledTimes(HH:mm,HH:mm,...)
      */
     public String serialize() {
         String tc = tweetContent != null
@@ -93,6 +116,11 @@ public class ConversationSession {
         String bc = (batchContents != null && !batchContents.isEmpty())
                 ? batchContents.stream()
                     .map(s -> Base64.getEncoder().encodeToString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .collect(Collectors.joining(","))
+                : "";
+        String bst = (batchScheduledTimes != null && !batchScheduledTimes.isEmpty())
+                ? batchScheduledTimes.stream()
+                    .map(LocalTime::toString)
                     .collect(Collectors.joining(","))
                 : "";
         return String.join("|",
@@ -105,7 +133,9 @@ public class ConversationSession {
                 String.valueOf(batchIntervalMinutes),
                 String.valueOf(pendingIntervalMinutes),
                 String.valueOf(batchDeleteAfterMinutes),
-                bc);
+                bc,
+                batchContentMode.name(),
+                bst);
     }
 
     /**
@@ -131,6 +161,14 @@ public class ConversationSession {
             if (!parts[9].isEmpty()) {
                 s.batchContents = Arrays.stream(parts[9].split(","))
                         .map(encoded -> new String(Base64.getDecoder().decode(encoded), java.nio.charset.StandardCharsets.UTF_8))
+                        .collect(Collectors.toList());
+            }
+            if (parts.length > 10 && !parts[10].isEmpty()) {
+                s.batchContentMode = BatchContentMode.valueOf(parts[10]);
+            }
+            if (parts.length > 11 && !parts[11].isEmpty()) {
+                s.batchScheduledTimes = Arrays.stream(parts[11].split(","))
+                        .map(LocalTime::parse)
                         .collect(Collectors.toList());
             }
         } catch (Exception e) {

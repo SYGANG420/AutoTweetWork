@@ -12,8 +12,15 @@ import java.awt.datatransfer.StringSelection;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * X.com のツイート投稿・削除を自動化する
@@ -21,12 +28,61 @@ import java.util.Random;
 public class TwitterBot {
 
     private static final String X_HOME = "https://x.com/home";
+    private static final String DIALOG_XPATH = "//*[@role='dialog']";
+    private static final String LESS_RELEVANT_ADS_BUTTON_XPATH =
+            "//*[@role='dialog']//button[normalize-space(.)='Keep less relevant ads' "
+                    + "or .//*[normalize-space()='Keep less relevant ads']]";
+    private static final String DIALOG_CLOSE_BUTTON_XPATH =
+            "//*[@role='dialog']//*[self::button or @role='button']"
+                    + "[@aria-label='Close' or @aria-label='閉じる' "
+                    + "or contains(@data-testid,'close')]";
+    private static final String INPUT_VALIDATION_ABORT_MESSAGE =
+            "入力内容の検証に失敗したため投稿を中止しました";
+    private static final Path POST_IMAGE_PNG = Path.of("templates", "post_image.png");
+    private static final Path POST_IMAGE_JPG = Path.of("templates", "post_image.jpg");
+    private static final int IMAGE_ATTACH_MAX_ATTEMPTS = 3;
+    private static final int IMAGE_PREVIEW_WAIT_SECONDS = 10;
+    private static final int IMAGE_ATTACH_RETRY_DELAY_MS = 1200;
+    private static final int IMPRESSION_WAIT_SECONDS = 10;
+    private static final Pattern IMPRESSION_NUMBER_PATTERN =
+            Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*([KkMmBb万億]?)");
+    private static final String IMAGE_FILE_INPUT_CSS =
+            "input[data-testid='fileInput'][type='file'], input[type='file'][accept*='image'], input[type='file']";
+    private static final String IMAGE_PREVIEW_CSS =
+            "[data-testid='attachments'], [data-testid='tweetPhoto'], [data-testid='mediaPreview'], "
+                    + "[data-testid='removeMedia'], img[src^='blob:']";
+
+    // Natural typing tuning values. Adjust these to change typing behavior.
+    private static final int TYPE_DELAY_MIN_MS = 55;
+    private static final int TYPE_DELAY_MAX_MS = 150;
+    private static final int LINE_BREAK_PAUSE_MIN_MS = 650;
+    private static final int LINE_BREAK_PAUSE_MAX_MS = 1100;
+    private static final double THINKING_PAUSE_BOUNDARY_PROBABILITY = 0.55;
+    private static final int THINKING_PAUSE_FORCE_MIN_CODEPOINTS = 20;
+    private static final int THINKING_PAUSE_MAX_PER_POST = 3;
+    private static final int THINKING_PAUSE_MIN_MS = 700;
+    private static final int THINKING_PAUSE_MAX_MS = 1800;
+    private static final String THINKING_PAUSE_BOUNDARY_CHARS = "、。,.!?！？;；:：・";
+    private static final double TYPO_FIRST_PROBABILITY = 0.68;
+    private static final double TYPO_SECOND_PROBABILITY = 0.30;
+    private static final int TYPO_INSERT_MIN_CHARS = 1;
+    private static final int TYPO_INSERT_MAX_CHARS = 2;
+    private static final int TYPO_BEFORE_BACKSPACE_MIN_MS = 90;
+    private static final int TYPO_BEFORE_BACKSPACE_MAX_MS = 220;
+    private static final int TYPO_BACKSPACE_DELAY_MIN_MS = 45;
+    private static final int TYPO_BACKSPACE_DELAY_MAX_MS = 110;
+    private static final String JAPANESE_TYPO_CHARS =
+            "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん";
+    private static final String ASCII_FALLBACK_TYPO_CHARS = "asdfghjklqwertyuiopzxcvbnm";
+    private static final String DIGIT_TYPO_CHARS = "1234567890";
+    private static final String SYMBOL_TYPO_CHARS = "、。！？・ー";
+    private static final String[] KEYBOARD_ROWS = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
 
     private WebDriver driver;           // reconnect で差し替えるため非final
     private WebDriverWait wait;
     private WebDriverWait waitShort;    // 5秒の短いタイムアウト
-    private final String username;
-    private final String profilePath;   // Chrome 再起動用
+    private String username;
+    private String profilePath;   // Chrome 再起動用
     private final Random random = new Random();
 
     public TwitterBot(ChromeDriver driver, String username, String profilePath) {
@@ -76,12 +132,31 @@ public class TwitterBot {
         log("Chrome 再起動完了");
     }
 
+    /**
+     * 投稿先アカウントを切り替える。既存 Chrome を閉じ、新しいプロファイルで再起動する。
+     * BotHandler の seleniumExecutor 上から呼ばれる想定。
+     */
+    public synchronized void switchAccount(String newUsername, String newProfilePath) throws Exception {
+        String normalizedUsername = newUsername.replaceFirst("^@", "");
+        log("[Account] 既存Chromeを終了し、@" + normalizedUsername + " のプロファイルで再起動します");
+        try { driver.quit(); } catch (Exception ignored) {}
+        Thread.sleep(2000);
+
+        ChromeDriver newDriver = BrowserManager.createDriver(newProfilePath);
+        this.driver = newDriver;
+        this.username = normalizedUsername;
+        this.profilePath = newProfilePath;
+        this.wait = new WebDriverWait(newDriver, Duration.ofSeconds(20));
+        this.waitShort = new WebDriverWait(newDriver, Duration.ofSeconds(5));
+        log("[Account] @" + normalizedUsername + " への切り替え完了");
+    }
+
     // ===================== PUBLIC API =====================
 
     /**
      * ツイートを投稿し、投稿されたツイートのURLを返す
      */
-    public String postTweet(String text) throws Exception {
+    public TweetPostResult postTweet(String text) throws Exception {
         ensureAlive();
         log("ホームに移動...");
         driver.get(X_HOME);
@@ -94,6 +169,8 @@ public class TwitterBot {
             throw new IllegalStateException(
                 "X.com にログインされていません。\nURL: " + currentUrl);
         }
+
+        dismissInterruptionPopups("home_loaded");
 
         // ツイート作成ボタン（サイドバー）
         WebElement composeBtn = waitClickable("[data-testid='SideNav_NewTweet_Button']");
@@ -108,28 +185,31 @@ public class TwitterBot {
         humanDelay();
         screenshot("02_textarea_visible");
 
-        // テキスト入力: 改行を保持するため1行ずつ貼り付け、改行部分は Shift+Enter で挿入
+        ImageAttachmentResult imageAttachment = attachPostImageIfAvailable();
+        screenshot("02_after_image_attach");
+        textarea = wait.until(ExpectedConditions.elementToBeClickable(
+                By.cssSelector("[data-testid='tweetTextarea_0']")));
+
+        // テキスト入力: 本文全体を1文字ずつ自然入力し、送信前に内容を検証する
         // JS クリックでオーバーレイによる click intercepted を回避
         ((JavascriptExecutor) driver).executeScript("arguments[0].scrollIntoView(true);", textarea);
         Thread.sleep(300);
         ((JavascriptExecutor) driver).executeScript("arguments[0].click();", textarea);
         humanDelay();
-        String[] lines = text.split("\n", -1);
-        for (int i = 0; i < lines.length; i++) {
-            String line = lines[i];
-            if (!line.isEmpty()) {
-                setClipboard(line);
-                new Actions(driver).keyDown(Keys.CONTROL).sendKeys("v").keyUp(Keys.CONTROL).perform();
-                Thread.sleep(200);
-            }
-            if (i < lines.length - 1) {
-                // X.com の改行: Shift+Enter
-                new Actions(driver).keyDown(Keys.SHIFT).sendKeys(Keys.ENTER).keyUp(Keys.SHIFT).perform();
-                Thread.sleep(200);
-            }
+        String normalizedText = normalizeLineEndings(text);
+        try {
+            typeTextNaturally(normalizedText);
+            verifyTweetTextareaText(textarea, normalizedText);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log("[Typing] 入力処理が中断されました: " + e.getMessage());
+            throw e;
+        } catch (Exception e) {
+            log("[Typing] 入力処理エラー: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            throw e;
         }
-        log("テキスト入力（" + lines.length + "行）: "
-                + text.substring(0, Math.min(text.length(), 60)).replace("\n", "↵"));
+        log("テキスト自然入力完了: "
+                + normalizedText.substring(0, Math.min(normalizedText.length(), 60)).replace("\n", "↵"));
         humanDelay();
         screenshot("03_after_text_input");
 
@@ -143,13 +223,15 @@ public class TwitterBot {
 
         // プロファイルページでURL取得。Chrome が死んでいたら再起動して再試行
         try {
-            return fetchLatestTweetUrl();
+            String url = fetchLatestTweetUrl();
+            return new TweetPostResult(url, imageAttachment.status(), imageAttachment.imagePath());
         } catch (Exception e) {
             if (!isAlive()) {
                 log("Chrome がURL取得中に停止 — 再起動して再試行します...");
                 reconnect();
                 Thread.sleep(3000);
-                return fetchLatestTweetUrl();
+                String url = fetchLatestTweetUrl();
+                return new TweetPostResult(url, imageAttachment.status(), imageAttachment.imagePath());
             }
             throw e;
         }
@@ -182,6 +264,42 @@ public class TwitterBot {
 
         humanDelay();
         log("削除完了");
+    }
+
+    /**
+     * 投稿詳細ページを開き、表示回数（Views/表示）を取得する。
+     * 投稿処理はこの後 X_HOME から始めるため、ここでのページ遷移は投稿本体へ持ち越さない。
+     */
+    public TweetImpressionResult fetchTweetImpressions(String tweetUrl) throws Exception {
+        ensureAlive();
+        log("[Impression] 投稿詳細ページへ移動: " + tweetUrl);
+        driver.get(tweetUrl);
+
+        WebDriverWait impressionWait = new WebDriverWait(driver, Duration.ofSeconds(IMPRESSION_WAIT_SECONDS));
+        WebElement article = impressionWait.until(ExpectedConditions.presenceOfElementLocated(
+                By.xpath("(//article[@data-testid='tweet'])[1]")));
+
+        Thread.sleep(1500);
+        TweetImpressionResult result = findImpressionInAnalyticsLinks(article);
+        if (result != null) {
+            log("[Impression] 表示回数取得: " + result.count() + " (" + result.rawText() + ")");
+            return result;
+        }
+
+        result = findImpressionInAriaLabels(article);
+        if (result != null) {
+            log("[Impression] 表示回数取得: " + result.count() + " (" + result.rawText() + ")");
+            return result;
+        }
+
+        String source = driver.getPageSource();
+        if (source.contains("This Tweet is unavailable")
+                || source.contains("Tweet unavailable")
+                || source.contains("このポストは表示できません")
+                || source.contains("このツイートは非表示")) {
+            throw new IllegalStateException("投稿が非表示または削除済みの可能性があります");
+        }
+        throw new NoSuchElementException("表示回数要素が見つかりません");
     }
 
     /**
@@ -250,8 +368,9 @@ public class TwitterBot {
         }
     }
 
-    public WebDriver getDriver()  { return driver; }
-    public String    getUsername() { return username; }
+    public synchronized WebDriver getDriver()  { return driver; }
+    public synchronized String    getUsername() { return username; }
+    public synchronized String    getProfilePath() { return profilePath; }
 
     // ===================== 内部レコード =====================
 
@@ -266,7 +385,431 @@ public class TwitterBot {
         }
     }
 
+    public record TweetPostResult(String url, ImageAttachmentStatus imageStatus, String imagePath) {
+        public boolean hasImageNotice() {
+            return imageStatus == ImageAttachmentStatus.NOT_FOUND
+                    || imageStatus == ImageAttachmentStatus.FAILED;
+        }
+
+        public String imageNotice() {
+            if (imageStatus == ImageAttachmentStatus.NOT_FOUND) {
+                return "画像が見つからないためテキストのみで投稿しました";
+            }
+            if (imageStatus == ImageAttachmentStatus.FAILED) {
+                return "画像の添付に失敗したため、テキストのみで投稿しました";
+            }
+            return "";
+        }
+    }
+
+    public record TweetImpressionResult(long count, String rawText, String source) {}
+
+    public enum ImageAttachmentStatus {
+        ATTACHED,
+        NOT_FOUND,
+        FAILED
+    }
+
+    private record ImageAttachmentResult(ImageAttachmentStatus status, String imagePath) {}
+
     // ===================== PRIVATE =====================
+
+    private TweetImpressionResult findImpressionInAnalyticsLinks(WebElement article) {
+        List<WebElement> links = article.findElements(By.cssSelector("a[href$='/analytics']"));
+        for (WebElement link : links) {
+            String raw = firstNonBlank(link.getText(), link.getAttribute("aria-label"));
+            Long count = parseImpressionCount(raw);
+            if (count != null) {
+                return new TweetImpressionResult(count, normalizeImpressionRawText(raw), "analytics_link");
+            }
+        }
+        return null;
+    }
+
+    private TweetImpressionResult findImpressionInAriaLabels(WebElement article) {
+        List<WebElement> ariaEls = article.findElements(By.xpath(
+                ".//*[@aria-label and (contains(@aria-label,'views') "
+                        + "or contains(@aria-label,'Views') "
+                        + "or contains(@aria-label,'表示'))]"));
+        for (WebElement el : ariaEls) {
+            String raw = el.getAttribute("aria-label");
+            Long count = parseImpressionCount(raw);
+            if (count != null) {
+                return new TweetImpressionResult(count, normalizeImpressionRawText(raw), "aria_label");
+            }
+        }
+        return null;
+    }
+
+    private Long parseImpressionCount(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+
+        String text = normalizeImpressionRawText(raw);
+        Matcher matcher = IMPRESSION_NUMBER_PATTERN.matcher(text);
+        while (matcher.find()) {
+            try {
+                String numericText = matcher.group(1).replace(",", "");
+                double value = Double.parseDouble(numericText);
+                String suffix = matcher.group(2);
+                if (suffix != null && !suffix.isBlank()) {
+                    value *= switch (suffix) {
+                        case "K", "k" -> 1_000D;
+                        case "M", "m" -> 1_000_000D;
+                        case "B", "b" -> 1_000_000_000D;
+                        case "万" -> 10_000D;
+                        case "億" -> 100_000_000D;
+                        default -> 1D;
+                    };
+                }
+                return Math.max(0L, Math.round(value));
+            } catch (NumberFormatException ignored) {
+                // 次の候補を試す
+            }
+        }
+        return null;
+    }
+
+    private String normalizeImpressionRawText(String raw) {
+        return raw == null ? "" : raw.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
+    }
+
+    private String firstNonBlank(String first, String second) {
+        if (first != null && !first.isBlank()) return first;
+        if (second != null && !second.isBlank()) return second;
+        return "";
+    }
+
+    private ImageAttachmentResult attachPostImageIfAvailable() throws InterruptedException {
+        Path imagePath = resolvePostImagePath();
+        if (imagePath == null) {
+            log("[Image] post_image.png / post_image.jpg が見つかりません。テキストのみで投稿します");
+            return new ImageAttachmentResult(ImageAttachmentStatus.NOT_FOUND, null);
+        }
+
+        String absolutePath = imagePath.toAbsolutePath().normalize().toString();
+        log("[Image] 添付画像を検出: " + absolutePath);
+
+        for (int attempt = 1; attempt <= IMAGE_ATTACH_MAX_ATTEMPTS; attempt++) {
+            try {
+                WebElement fileInput = findImageFileInput();
+                if (fileInput == null) {
+                    log("[Image] file input が見つかりません: attempt=" + attempt);
+                } else {
+                    revealFileInput(fileInput);
+                    fileInput.sendKeys(absolutePath);
+                    log("[Image] file input へ画像パスを送信: attempt=" + attempt);
+                    if (waitForImagePreview()) {
+                        log("[Image] 画像プレビューを確認しました: " + absolutePath);
+                        return new ImageAttachmentResult(ImageAttachmentStatus.ATTACHED, absolutePath);
+                    }
+                    log("[Image] 画像プレビューを確認できません: attempt=" + attempt);
+                }
+            } catch (Exception e) {
+                log("[Image] 添付試行エラー: attempt=" + attempt + " "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
+
+            if (attempt < IMAGE_ATTACH_MAX_ATTEMPTS) {
+                log("[Image] 画像添付をリトライします: nextAttempt=" + (attempt + 1));
+                Thread.sleep(IMAGE_ATTACH_RETRY_DELAY_MS);
+            }
+        }
+
+        log("[Image] 画像の添付に失敗しました。テキストのみで投稿を続行します: " + absolutePath);
+        return new ImageAttachmentResult(ImageAttachmentStatus.FAILED, absolutePath);
+    }
+
+    private Path resolvePostImagePath() {
+        if (Files.isRegularFile(POST_IMAGE_PNG)) {
+            return POST_IMAGE_PNG;
+        }
+        if (Files.isRegularFile(POST_IMAGE_JPG)) {
+            return POST_IMAGE_JPG;
+        }
+        return null;
+    }
+
+    private WebElement findImageFileInput() {
+        List<WebElement> inputs = driver.findElements(By.cssSelector(IMAGE_FILE_INPUT_CSS));
+        for (WebElement input : inputs) {
+            try {
+                String type = input.getAttribute("type");
+                if ("file".equalsIgnoreCase(type)) {
+                    return input;
+                }
+            } catch (StaleElementReferenceException ignored) {
+                // DOM更新中の stale は次の input を見る
+            }
+        }
+        return null;
+    }
+
+    private void revealFileInput(WebElement fileInput) {
+        ((JavascriptExecutor) driver).executeScript(
+                "arguments[0].style.display='block';"
+                        + "arguments[0].style.visibility='visible';"
+                        + "arguments[0].style.opacity=1;"
+                        + "arguments[0].style.width='1px';"
+                        + "arguments[0].style.height='1px';",
+                fileInput);
+    }
+
+    private boolean waitForImagePreview() {
+        try {
+            WebDriverWait imageWait = new WebDriverWait(driver, Duration.ofSeconds(IMAGE_PREVIEW_WAIT_SECONDS));
+            return Boolean.TRUE.equals(imageWait.until(d -> hasDisplayedElement(By.cssSelector(IMAGE_PREVIEW_CSS))));
+        } catch (TimeoutException e) {
+            return false;
+        }
+    }
+
+    private boolean hasDisplayedElement(By by) {
+        List<WebElement> elements = driver.findElements(by);
+        for (WebElement element : elements) {
+            try {
+                if (element.isDisplayed()) {
+                    return true;
+                }
+            } catch (StaleElementReferenceException ignored) {
+                // DOM更新中の stale は次の要素を見る
+            }
+        }
+        return false;
+    }
+
+    private void typeTextNaturally(String text) throws InterruptedException {
+        int[] codePoints = text.codePoints().toArray();
+        Set<Integer> typoPositions = chooseTypoPositions(codePoints);
+        Set<Integer> thinkingPausePositions = chooseThinkingPausePositions(codePoints);
+        log("[Typing] 自然入力開始: length=" + codePoints.length
+                + ", typos=" + typoPositions.size()
+                + ", thinkingPauses=" + thinkingPausePositions.size());
+
+        for (int i = 0; i < codePoints.length; i++) {
+            int codePoint = codePoints[i];
+            if (typoPositions.contains(i)) {
+                performTypoCorrection(codePoint);
+            }
+
+            typeCodePoint(codePoint);
+            pauseAfterCodePoint(codePoint, thinkingPausePositions.contains(i));
+        }
+
+        log("[Typing] 自然入力終了: typos=" + typoPositions.size()
+                + ", thinkingPauses=" + thinkingPausePositions.size());
+    }
+
+    private Set<Integer> chooseThinkingPausePositions(int[] codePoints) {
+        List<Integer> candidatePositions = new ArrayList<>();
+        for (int i = 0; i < codePoints.length - 1; i++) {
+            if (isThinkingPauseBoundary(codePoints[i])) {
+                candidatePositions.add(i);
+            }
+        }
+
+        Set<Integer> positions = new HashSet<>();
+        for (Integer position : candidatePositions) {
+            if (positions.size() >= THINKING_PAUSE_MAX_PER_POST) {
+                break;
+            }
+            if (random.nextDouble() < THINKING_PAUSE_BOUNDARY_PROBABILITY) {
+                positions.add(position);
+            }
+        }
+
+        if (positions.isEmpty()
+                && codePoints.length >= THINKING_PAUSE_FORCE_MIN_CODEPOINTS
+                && !candidatePositions.isEmpty()) {
+            positions.add(candidatePositions.get(random.nextInt(candidatePositions.size())));
+        }
+
+        return positions;
+    }
+
+    private boolean isThinkingPauseBoundary(int codePoint) {
+        return codePoint == '\n'
+                || codePoint == ' '
+                || codePoint == '　'
+                || THINKING_PAUSE_BOUNDARY_CHARS.indexOf(codePoint) >= 0;
+    }
+
+    private Set<Integer> chooseTypoPositions(int[] codePoints) {
+        List<Integer> eligiblePositions = new ArrayList<>();
+        for (int i = 0; i < codePoints.length; i++) {
+            if (isTypoEligible(codePoints[i])) {
+                eligiblePositions.add(i);
+            }
+        }
+
+        Set<Integer> positions = new HashSet<>();
+        if (eligiblePositions.isEmpty()) {
+            return positions;
+        }
+
+        int typoCount = 0;
+        if (random.nextDouble() < TYPO_FIRST_PROBABILITY) {
+            typoCount = 1;
+            if (random.nextDouble() < TYPO_SECOND_PROBABILITY) {
+                typoCount = 2;
+            }
+        }
+        typoCount = Math.min(typoCount, eligiblePositions.size());
+
+        while (positions.size() < typoCount) {
+            positions.add(eligiblePositions.get(random.nextInt(eligiblePositions.size())));
+        }
+        return positions;
+    }
+
+    private boolean isTypoEligible(int codePoint) {
+        return !Character.isWhitespace(codePoint) && !Character.isISOControl(codePoint);
+    }
+
+    private void performTypoCorrection(int correctCodePoint) throws InterruptedException {
+        String typoText = buildTypoText(correctCodePoint);
+        int typoLength = typoText.codePointCount(0, typoText.length());
+
+        new Actions(driver).sendKeys(typoText).perform();
+        sleepRandom(TYPO_BEFORE_BACKSPACE_MIN_MS, TYPO_BEFORE_BACKSPACE_MAX_MS);
+
+        for (int i = 0; i < typoLength; i++) {
+            new Actions(driver).sendKeys(Keys.BACK_SPACE).perform();
+            sleepRandom(TYPO_BACKSPACE_DELAY_MIN_MS, TYPO_BACKSPACE_DELAY_MAX_MS);
+        }
+
+        log("[Typing] タイプミスを修正: wrongChars=" + typoLength);
+    }
+
+    private String buildTypoText(int correctCodePoint) {
+        String pool = typoPoolFor(correctCodePoint);
+        String correct = new String(Character.toChars(correctCodePoint));
+
+        for (int attempt = 0; attempt < 5; attempt++) {
+            int length = TYPO_INSERT_MIN_CHARS
+                    + random.nextInt(TYPO_INSERT_MAX_CHARS - TYPO_INSERT_MIN_CHARS + 1);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < length; i++) {
+                sb.append(pool.charAt(random.nextInt(pool.length())));
+            }
+            String typo = sb.toString();
+            if (!typo.equals(correct)) {
+                return typo;
+            }
+        }
+
+        return pool.length() > 1 ? String.valueOf(pool.charAt(1)) : pool;
+    }
+
+    private String typoPoolFor(int codePoint) {
+        Character.UnicodeScript script = Character.UnicodeScript.of(codePoint);
+        if (script == Character.UnicodeScript.HIRAGANA
+                || script == Character.UnicodeScript.KATAKANA
+                || script == Character.UnicodeScript.HAN) {
+            return JAPANESE_TYPO_CHARS;
+        }
+        if (codePoint >= '0' && codePoint <= '9') {
+            return DIGIT_TYPO_CHARS;
+        }
+        if ((codePoint >= 'a' && codePoint <= 'z') || (codePoint >= 'A' && codePoint <= 'Z')) {
+            return keyboardNeighborPool((char) codePoint);
+        }
+        return SYMBOL_TYPO_CHARS;
+    }
+
+    private String keyboardNeighborPool(char value) {
+        char lower = Character.toLowerCase(value);
+        for (String row : KEYBOARD_ROWS) {
+            int index = row.indexOf(lower);
+            if (index >= 0) {
+                StringBuilder pool = new StringBuilder();
+                if (index > 0) {
+                    pool.append(row.charAt(index - 1));
+                }
+                if (index < row.length() - 1) {
+                    pool.append(row.charAt(index + 1));
+                }
+                return pool.length() > 0 ? pool.toString() : ASCII_FALLBACK_TYPO_CHARS;
+            }
+        }
+        return ASCII_FALLBACK_TYPO_CHARS;
+    }
+
+    private void typeCodePoint(int codePoint) {
+        if (codePoint == '\n') {
+            new Actions(driver).keyDown(Keys.SHIFT).sendKeys(Keys.ENTER).keyUp(Keys.SHIFT).perform();
+            return;
+        }
+        new Actions(driver).sendKeys(new String(Character.toChars(codePoint))).perform();
+    }
+
+    private void pauseAfterCodePoint(int codePoint, boolean thinkingPause) throws InterruptedException {
+        if (codePoint == '\n') {
+            sleepRandom(LINE_BREAK_PAUSE_MIN_MS, LINE_BREAK_PAUSE_MAX_MS);
+        } else {
+            sleepRandom(TYPE_DELAY_MIN_MS, TYPE_DELAY_MAX_MS);
+        }
+
+        if (thinkingPause) {
+            log("[Typing] 考える間: after=" + describeBoundary(codePoint));
+            sleepRandom(THINKING_PAUSE_MIN_MS, THINKING_PAUSE_MAX_MS);
+        }
+    }
+
+    private String describeBoundary(int codePoint) {
+        if (codePoint == '\n') {
+            return "line_break";
+        }
+        if (codePoint == ' ' || codePoint == '　') {
+            return "space";
+        }
+        return new String(Character.toChars(codePoint));
+    }
+
+    private void verifyTweetTextareaText(WebElement textarea, String expected) {
+        String actual = readTweetTextareaText(textarea);
+        String normalizedExpected = normalizeLineEndings(expected);
+        String normalizedActual = normalizeLineEndings(actual);
+        if (!normalizedExpected.equals(normalizedActual)) {
+            log("[Typing] 入力内容検証失敗: expectedLength="
+                    + normalizedExpected.codePointCount(0, normalizedExpected.length())
+                    + ", actualLength=" + normalizedActual.codePointCount(0, normalizedActual.length()));
+            log("[Typing] 期待値プレビュー: " + previewForLog(normalizedExpected));
+            log("[Typing] 実値プレビュー: " + previewForLog(normalizedActual));
+            throw new IllegalStateException(INPUT_VALIDATION_ABORT_MESSAGE);
+        }
+        log("[Typing] 送信前入力検証OK: length="
+                + normalizedExpected.codePointCount(0, normalizedExpected.length()));
+    }
+
+    private String readTweetTextareaText(WebElement textarea) {
+        Object value = ((JavascriptExecutor) driver).executeScript(
+                "const el = arguments[0];"
+                        + "return el.innerText !== undefined ? el.innerText : (el.textContent || '');",
+                textarea);
+        return value == null ? "" : value.toString();
+    }
+
+    private String normalizeLineEndings(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
+    private String previewForLog(String value) {
+        String preview = normalizeLineEndings(value).replace("\n", "\\n");
+        if (preview.length() > 120) {
+            return preview.substring(0, 120) + "...";
+        }
+        return preview;
+    }
+
+    private void sleepRandom(int minMs, int maxMs) throws InterruptedException {
+        int range = maxMs - minMs + 1;
+        Thread.sleep(minMs + random.nextInt(range));
+    }
 
     /**
      * 送信ボタンを探す（tweetButton と tweetButtonInline の両方に対応）
@@ -281,6 +824,107 @@ public class TwitterBot {
             // disabled でも見つけてクリック（テキスト未入力の場合のデバッグ用）
             return wait.until(ExpectedConditions.presenceOfElementLocated(
                     By.xpath("//*[contains(@data-testid,'tweetButton')]")));
+        }
+    }
+
+    /**
+     * X が不定期に出す割り込みポップアップを閉じる。
+     * 投稿本体の操作前後に軽く確認し、未表示ならそのまま進む。
+     */
+    private void dismissInterruptionPopups(String phase) throws InterruptedException {
+        try {
+            log("[Popup] 割り込みポップアップ確認: " + phase);
+
+            WebElement lessRelevantAdsButton = findVisibleElement(LESS_RELEVANT_ADS_BUTTON_XPATH, 2);
+            if (lessRelevantAdsButton != null) {
+                log("[Popup] 広告設定ダイアログを検出: Keep less relevant ads を選択します");
+                clickPopupElement(lessRelevantAdsButton);
+                Thread.sleep(500);
+                log("[Popup] 広告設定ダイアログを閉じました");
+                return;
+            }
+
+            if (!hasVisibleDialog()) {
+                log("[Popup] 割り込みポップアップなし: " + phase);
+                return;
+            }
+
+            log("[Popup] 未知の割り込みポップアップを検出: Escで閉じます");
+            new Actions(driver).sendKeys(Keys.ESCAPE).perform();
+            Thread.sleep(500);
+            if (!hasVisibleDialog()) {
+                log("[Popup] 未知の割り込みポップアップをEscで閉じました");
+                return;
+            }
+
+            WebElement closeButton = findVisibleElement(DIALOG_CLOSE_BUTTON_XPATH, 1);
+            if (closeButton != null) {
+                log("[Popup] 閉じるボタンを検出、クリックします");
+                clickPopupElement(closeButton);
+                Thread.sleep(500);
+                if (!hasVisibleDialog()) {
+                    log("[Popup] 閉じるボタンで割り込みポップアップを閉じました");
+                } else {
+                    log("[Popup] 閉じるボタンを押しましたが、ダイアログが残っています");
+                }
+                return;
+            }
+
+            log("[Popup] 未知の割り込みポップアップを閉じる手段が見つかりませんでした");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log("[Popup] 処理中断: " + e.getMessage());
+            throw e;
+        } catch (Exception e) {
+            log("[Popup] 処理エラー: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    private WebElement findVisibleElement(String xpath, int timeoutSeconds) {
+        try {
+            WebDriverWait popupWait = new WebDriverWait(driver, Duration.ofSeconds(timeoutSeconds));
+            return popupWait.until(d -> {
+                List<WebElement> elements = d.findElements(By.xpath(xpath));
+                for (WebElement element : elements) {
+                    try {
+                        if (element.isDisplayed() && element.isEnabled()) {
+                            return element;
+                        }
+                    } catch (StaleElementReferenceException ignored) {
+                        // DOM更新中の一時的な stale は次の要素を見る
+                    }
+                }
+                return null;
+            });
+        } catch (TimeoutException e) {
+            return null;
+        }
+    }
+
+    private boolean hasVisibleDialog() {
+        List<WebElement> dialogs = driver.findElements(By.xpath(DIALOG_XPATH));
+        for (WebElement dialog : dialogs) {
+            try {
+                if (dialog.isDisplayed()) {
+                    return true;
+                }
+            } catch (StaleElementReferenceException ignored) {
+                // DOM更新中の一時的な stale は無視して確認を続ける
+            }
+        }
+        return false;
+    }
+
+    private void clickPopupElement(WebElement element) throws InterruptedException {
+        try {
+            ((JavascriptExecutor) driver).executeScript(
+                    "arguments[0].scrollIntoView({block:'center', inline:'center'});", element);
+            Thread.sleep(200);
+            element.click();
+        } catch (WebDriverException e) {
+            log("[Popup] 通常クリック失敗、JavaScriptクリックを試行: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            ((JavascriptExecutor) driver).executeScript("arguments[0].click();", element);
         }
     }
 

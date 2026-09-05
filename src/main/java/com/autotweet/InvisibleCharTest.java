@@ -49,7 +49,7 @@ public class InvisibleCharTest {
             System.out.println("投稿中...");
             TwitterBot.TweetPostResult result = bot.postTweet(tweetText);
             url = result.url();
-            db.saveTweet(url, tweetText);
+            db.saveTweet(url, result.postedText());
             System.out.println("投稿URL: " + url);
             System.out.println();
             System.out.println("✅ 投稿成功！");

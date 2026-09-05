@@ -1,5 +1,6 @@
 package com.autotweet;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -20,12 +21,26 @@ final class TemplatePostComposer {
 
         List<Database.GreetingRecord> greetings = db.getGreetings();
         if (greetings.isEmpty()) {
-            return new Composed(part2.content(), part2.templateIndex(), true);
+            return new Composed(part2.content(), part2.templateIndex(), true, null);
         }
 
-        Database.GreetingRecord greeting = greetings.get(ThreadLocalRandom.current().nextInt(greetings.size()));
-        return new Composed(greeting.text() + "\n" + part2.content(), part2.templateIndex(), false);
+        List<Database.GreetingRecord> candidates = greetings;
+        Integer lastGreetingId = db.getLastGreetingId(accountName);
+        if (greetings.size() > 1 && lastGreetingId != null) {
+            candidates = new ArrayList<>();
+            for (Database.GreetingRecord greeting : greetings) {
+                if (greeting.id() != lastGreetingId) {
+                    candidates.add(greeting);
+                }
+            }
+            if (candidates.isEmpty()) {
+                candidates = greetings;
+            }
+        }
+
+        Database.GreetingRecord greeting = candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
+        return new Composed(greeting.text() + "\n" + part2.content(), part2.templateIndex(), false, greeting.id());
     }
 
-    record Composed(String content, int part2TemplateIndex, boolean greetingMissing) {}
+    record Composed(String content, int part2TemplateIndex, boolean greetingMissing, Integer greetingId) {}
 }

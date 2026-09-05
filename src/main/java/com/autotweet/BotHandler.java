@@ -9,7 +9,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.*;
@@ -34,10 +38,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class BotHandler {
 
     private static final String BASE_URL = "https://api.telegram.org/bot";
-    private static final int MAX_DAILY = 50;
+    private static final int MAX_DAILY = 200;
+    private static final int MAX_GREETING_LENGTH = 120;
+    private static final int MAX_BULK_GREETINGS = 50;
+    private static final int TELEGRAM_MESSAGE_CHUNK_LIMIT = 3000;
+    private static final String MENU_BUTTON_TEXT = "📋 メニュー";
     private static final Path ACCOUNT_PROFILE_ROOT = Path.of("C:\\profiles");
+    private static final int RANDOM_INTERVAL_MIN_MINUTES = 5;
+    private static final int RANDOM_INTERVAL_MAX_MINUTES = 10;
+    private static final DateTimeFormatter SQLITE_DATETIME_FORMAT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter TIME_OF_DAY_FORMAT =
+            DateTimeFormatter.ofPattern("HH:mm");
 
     private record InlineButton(String text, String callbackData) {}
+    private record BulkGreetingParseResult(List<String> greetings, int blankLines, int overLimitLines,
+                                           int overflowLines, List<String> skippedDetails) {}
 
     private final String token;
     private final long allowedChatId;
@@ -63,6 +79,7 @@ public class BotHandler {
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
         this.tweetScheduler  = new TweetScheduler(seleniumExecutor, twitterBot, db, this::sendMessage);
+        this.tweetScheduler.restorePendingSchedules();
         this.banCheckService = BanCheckService.createProduction(db);
 
         // Chrome keepalive: 5分ごとに生存確認。死んでいれば seleniumExecutor 上で再起動
@@ -96,6 +113,7 @@ public class BotHandler {
         running.set(true);
         long offset = 0;
         System.out.println("[Bot] ポーリング開始");
+        configureBotCommands();
 
         while (running.get()) {
             try {
@@ -141,7 +159,7 @@ public class BotHandler {
         }
 
         // /コマンド
-        if (text.equals("/menu")) {
+        if (isTopMenuRequest(text)) {
             sendTopMenu(chatId);
         } else if (text.equals("/menu_accounts")) {
             sendAccountMenu(chatId);
@@ -161,6 +179,14 @@ public class BotHandler {
             session.reset();
             session.state = ConversationSession.State.WAITING_ADD_GREETING;
             sendMessage(chatId, "💬 追加する挨拶文を入力してください。\n/cancel で中止できます。");
+        } else if (text.equals("/addgreetings") || text.equals("/addgreetings_prompt")) {
+            session.reset();
+            session.state = ConversationSession.State.WAITING_ADD_GREETINGS_BULK;
+            sendMessage(chatId,
+                    "💬 挨拶文をまとめて送ってください。\n"
+                            + "1行 = 1つの挨拶文として登録します。\n"
+                            + "最大 " + MAX_BULK_GREETINGS + " 件、各 " + MAX_GREETING_LENGTH + " 文字以内です。\n"
+                            + "空行は無視します。\n/cancel で中止できます。");
         } else if (text.equals("/delete") || text.equals("/delete_prompt")) {
             session.reset();
             session.state = ConversationSession.State.WAITING_DELETE_URL;
@@ -171,6 +197,24 @@ public class BotHandler {
             sendAccountSelectionMenu(chatId, true);
         } else if (text.equals("/removegreeting_select")) {
             sendGreetingRemovalMenu(chatId);
+        } else if (text.equals("/removegreetings_all_confirm")) {
+            sendRemoveAllGreetingsConfirm(chatId);
+        } else if (text.equals("/removegreetings_all")) {
+            handleRemoveAllGreetings(chatId);
+        } else if (text.equals("/delete_today_scheduled_confirm")) {
+            sendDeleteTodayScheduledConfirm(chatId);
+        } else if (text.equals("/delete_today_scheduled")) {
+            if (rejectIfAccountSwitching(chatId)) return;
+            sendMessage(chatId, "🧹 今日の予約投稿済みツイートを一括削除します。インプレッション取得後に削除します...");
+            seleniumExecutor.submit(() -> handleDeleteTodayScheduled(chatId));
+        } else if (text.equals("/delete_yesterday_scheduled_confirm")) {
+            sendDeleteYesterdayScheduledConfirm(chatId);
+        } else if (text.equals("/delete_yesterday_scheduled")) {
+            if (rejectIfAccountSwitching(chatId)) return;
+            sendMessage(chatId, "🧹 昨日の予約投稿済みツイートを一括削除します。インプレッション取得後に削除します...");
+            seleniumExecutor.submit(() -> handleDeleteYesterdayScheduled(chatId));
+        } else if (text.equals("/use_last_schedule_settings")) {
+            sendMessage(chatId, "前回予約条件の再利用は、予約投稿フローの終了時刻入力後に使えます。");
         } else if (text.equals("/start") || text.equals("/batch")) {
             session.reset();
             session.state = ConversationSession.State.BATCH_WAITING_START;
@@ -184,6 +228,8 @@ public class BotHandler {
             String t = text.substring(7).trim();
             sendMessage(chatId, "投稿中...");
             seleniumExecutor.submit(() -> handleTweet(chatId, t));
+        } else if (text.startsWith("/addgreetings ")) {
+            handleAddGreetingsBulk(chatId, text.substring(14).trim());
         } else if (text.startsWith("/addgreeting ")) {
             handleAddGreeting(chatId, text.substring(13).trim());
         } else if (text.equals("/greetings")) {
@@ -247,6 +293,10 @@ public class BotHandler {
             sendMessage(chatId, "キャンセルしました。");
             return;
         }
+        if (text.equals("/use_last_schedule_settings")) {
+            applyLastScheduleSettings(chatId, session);
+            return;
+        }
         if (isMenuNavigation(text)) {
             session.reset();
             db.deleteSession(chatId);
@@ -297,12 +347,16 @@ public class BotHandler {
                     sendMessage(chatId, "❌ 挨拶文を入力してください。");
                     return;
                 }
-                if (greeting.length() > 120) {
-                    sendMessage(chatId, "❌ 挨拶文は120文字以内で指定してください。");
+                if (greeting.length() > MAX_GREETING_LENGTH) {
+                    sendMessage(chatId, "❌ 挨拶文は" + MAX_GREETING_LENGTH + "文字以内で指定してください。");
                     return;
                 }
                 session.reset();
                 handleAddGreeting(chatId, greeting);
+            }
+            case WAITING_ADD_GREETINGS_BULK -> {
+                session.reset();
+                handleAddGreetingsBulk(chatId, text);
             }
             case WAITING_DELETE_URL -> {
                 String url = stripBrackets(text.trim());
@@ -337,7 +391,7 @@ public class BotHandler {
                 }
                 session.batchEndTime = t;
                 session.state = ConversationSession.State.BATCH_WAITING_INTERVAL;
-                sendMessage(chatId, "③ 投稿間隔（分）を教えてください\n（0 または 15〜240で入力してください。0=15〜25分ランダム、例: 30）");
+                sendBatchIntervalPrompt(chatId);
             }
             case BATCH_WAITING_INTERVAL -> {
                 String err = validateInterval(text.trim());
@@ -347,7 +401,7 @@ public class BotHandler {
                 }
                 session.batchIntervalMinutes = Integer.parseInt(text.trim());
                 session.state = ConversationSession.State.BATCH_WAITING_DELETE;
-                sendMessage(chatId, "④ 削除までの時間（分）を教えてください\n（0〜1440で入力してください。0=削除しない、例: 60）");
+                sendBatchDeletePrompt(chatId);
             }
             case BATCH_WAITING_DELETE -> {
                 String err = validateDeleteTime(text.trim());
@@ -357,10 +411,7 @@ public class BotHandler {
                 }
                 session.batchDeleteAfterMinutes = Integer.parseInt(text.trim());
                 session.state = ConversationSession.State.BATCH_WAITING_CONTENT_MODE;
-                sendMessage(chatId,
-                        "⑤ 投稿内容の方式を選んでください\n\n"
-                                + "1 = 手入力\n"
-                                + "2 = /postと同じ自動組み立て（挨拶ランダム + 定型文ローテーション）");
+                sendBatchContentModePrompt(chatId);
             }
             case BATCH_WAITING_CONTENT_MODE -> {
                 String choice = text.trim();
@@ -401,7 +452,14 @@ public class BotHandler {
                             session.batchContentMode,
                             session.batchContents,
                             session.batchDeleteAfterMinutes);
-                    if (err != null) sendMessage(chatId, err);
+                    if (err != null) {
+                        sendMessage(chatId, err);
+                    } else {
+                        db.saveSchedulePreference(chatId, twitterBot.getUsername(),
+                                session.batchIntervalMinutes,
+                                session.batchDeleteAfterMinutes,
+                                session.batchContentMode);
+                    }
                     session.reset();
                 } else {
                     sendMessage(chatId, "/confirm で確定、/cancel でキャンセルしてください。");
@@ -437,6 +495,94 @@ public class BotHandler {
         sendMessageWithKeyboard(chatId, session.batchConfirmText(), "/confirm", "/cancel");
     }
 
+    private void applyLastScheduleSettings(long chatId, ConversationSession session) {
+        if (session.state != ConversationSession.State.BATCH_WAITING_INTERVAL
+                || session.batchStartTime == null
+                || session.batchEndTime == null) {
+            sendMessage(chatId, "前回条件は、予約投稿フローで終了時刻を入力した後に使えます。");
+            return;
+        }
+
+        Database.SchedulePreference preference =
+                db.getSchedulePreference(chatId, twitterBot.getUsername());
+        if (preference == null) {
+            sendMessage(chatId, "前回保存済みの予約条件はまだありません。");
+            sendBatchIntervalPrompt(chatId);
+            return;
+        }
+
+        session.batchIntervalMinutes = preference.intervalMinutes();
+        session.batchDeleteAfterMinutes = preference.deleteAfterMinutes();
+        session.batchContentMode = preference.contentMode();
+        if (session.batchContentMode == ConversationSession.BatchContentMode.TEMPLATE) {
+            session.batchContents = List.of(TemplatePostComposer.SCHEDULED_TEMPLATE_PLACEHOLDER);
+            sendMessage(chatId, "前回条件を適用しました。\n" + schedulePreferenceSummary(preference));
+            prepareBatchConfirmation(chatId, session);
+            return;
+        }
+
+        session.state = ConversationSession.State.BATCH_WAITING_CONTENT;
+        sendMessage(chatId,
+                "前回条件を適用しました。\n"
+                        + schedulePreferenceSummary(preference)
+                        + "\n\n⑥ 投稿内容を入力してください\n"
+                        + "（改行を含む複数行も1ツイートとして投稿されます）");
+    }
+
+    private void sendBatchIntervalPrompt(long chatId) {
+        Database.SchedulePreference preference =
+                db.getSchedulePreference(chatId, twitterBot.getUsername());
+        StringBuilder message = new StringBuilder(
+                "③ 投稿間隔（分）を教えてください\n"
+                        + "（0 または 15〜240で入力してください。0=5〜10分ランダム、例: 30）");
+        List<List<InlineButton>> rows = new ArrayList<>();
+        if (preference != null) {
+            message.append("\n\n前回条件:\n").append(schedulePreferenceSummary(preference));
+            rows.add(List.of(button("前回条件を使う", "/use_last_schedule_settings")));
+        }
+        rows.add(List.of(button("0 ランダム", "0"), button("15分", "15"), button("30分", "30")));
+        sendMessageWithInlineKeyboard(chatId, message.toString(), rows);
+    }
+
+    private void sendBatchDeletePrompt(long chatId) {
+        sendMessageWithInlineKeyboard(chatId,
+                "④ 削除までの時間（分）を教えてください\n"
+                        + "（0〜1440で入力してください。0=削除しない、例: 60）",
+                List.of(
+                        List.of(button("0 削除しない", "0"), button("30分", "30"), button("60分", "60"))
+                ));
+    }
+
+    private void sendBatchContentModePrompt(long chatId) {
+        sendMessageWithInlineKeyboard(chatId,
+                "⑤ 投稿内容の方式を選んでください\n\n"
+                        + "1 = 手入力\n"
+                        + "2 = /postと同じ自動組み立て（挨拶ランダム + 定型文ローテーション）",
+                List.of(
+                        List.of(button("1 手入力", "1"), button("2 自動組み立て", "2"))
+                ));
+    }
+
+    private String schedulePreferenceSummary(Database.SchedulePreference preference) {
+        return "間隔: " + intervalLabel(preference.intervalMinutes()) + "\n"
+                + "削除: " + deleteLabel(preference.deleteAfterMinutes()) + "\n"
+                + "投稿方式: " + contentModeLabel(preference.contentMode());
+    }
+
+    private String intervalLabel(int intervalMinutes) {
+        return intervalMinutes == 0 ? "5〜10分ランダム" : intervalMinutes + "分ごと";
+    }
+
+    private String deleteLabel(int deleteAfterMinutes) {
+        return deleteAfterMinutes > 0 ? deleteAfterMinutes + "分後に削除" : "削除しない";
+    }
+
+    private String contentModeLabel(ConversationSession.BatchContentMode mode) {
+        return mode == ConversationSession.BatchContentMode.TEMPLATE
+                ? "/postと同じ自動組み立て"
+                : "手入力";
+    }
+
     private List<LocalTime> buildBatchScheduleTimes(LocalTime startTime, LocalTime endTime, int intervalMinutes) {
         List<LocalTime> times = new ArrayList<>();
         if (startTime == null || endTime == null) {
@@ -451,8 +597,9 @@ public class BotHandler {
         int elapsedMinutes = 0;
         times.add(startTime);
         while (true) {
+            LocalTime currentTime = startTime.plusMinutes(elapsedMinutes);
             int stepMinutes = intervalMinutes == 0
-                    ? ThreadLocalRandom.current().nextInt(15, 26)
+                    ? randomIntervalMinutes()
                     : intervalMinutes;
             elapsedMinutes += stepMinutes;
             if (elapsedMinutes > totalMinutes) {
@@ -464,6 +611,12 @@ public class BotHandler {
             }
         }
         return times;
+    }
+
+    private int randomIntervalMinutes() {
+        return ThreadLocalRandom.current().nextInt(
+                RANDOM_INTERVAL_MIN_MINUTES,
+                RANDOM_INTERVAL_MAX_MINUTES + 1);
     }
 
     // ===================== ボタンメニュー =====================
@@ -495,7 +648,8 @@ public class BotHandler {
                 "💬 挨拶文管理",
                 List.of(
                         List.of(button("📋 一覧", "/greetings")),
-                        List.of(button("➕ 追加", "/addgreeting_prompt"), button("🗑 削除", "/removegreeting_select")),
+                        List.of(button("➕ 追加", "/addgreeting_prompt"), button("➕ 一括追加", "/addgreetings_prompt")),
+                        List.of(button("🗑 削除", "/removegreeting_select"), button("🧹 全削除", "/removegreetings_all_confirm")),
                         List.of(button("⬅️ 戻る", "/menu"))
                 ));
     }
@@ -506,6 +660,8 @@ public class BotHandler {
                 List.of(
                         List.of(button("📊 状況", "/status"), button("📋 予約一覧", "/list")),
                         List.of(button("🗑 予約全キャンセル", "/cancel_all"), button("🧹 投稿削除", "/delete_prompt")),
+                        List.of(button("🧹 今日の予約投稿削除", "/delete_today_scheduled_confirm")),
+                        List.of(button("🧹 昨日の予約投稿削除", "/delete_yesterday_scheduled_confirm")),
                         List.of(button("🔎 シャドウBAN", "/shadowban"), button("❓ ヘルプ", "/help")),
                         List.of(button("⬅️ 戻る", "/menu"))
                 ));
@@ -549,6 +705,22 @@ public class BotHandler {
         sendMessageWithInlineKeyboard(chatId, "🗑 削除する挨拶文を選んでください。", rows);
     }
 
+    private void sendRemoveAllGreetingsConfirm(long chatId) {
+        int count = db.getGreetings().size();
+        if (count == 0) {
+            sendMessage(chatId, "登録済みの挨拶文はありません。");
+            return;
+        }
+
+        sendMessageWithInlineKeyboard(chatId,
+                "⚠️ 登録済みの挨拶文 " + count + " 件をすべて削除します。\n"
+                        + "この操作は元に戻せません。",
+                List.of(
+                        List.of(button("🧹 全削除する", "/removegreetings_all")),
+                        List.of(button("キャンセル", "/menu_greetings"))
+                ));
+    }
+
     private InlineButton button(String text, String callbackData) {
         return new InlineButton(text, callbackData);
     }
@@ -574,10 +746,13 @@ public class BotHandler {
             String content = composed.content();
             TwitterBot.TweetPostResult result = twitterBot.postTweet(content);
             String url = result.url();
-            db.saveTweet(url, content);
+            db.saveTweet(url, result.postedText());
             db.advancePart2Rotation(accountName, composed.part2TemplateIndex());
+            if (composed.greetingId() != null) {
+                db.setLastGreetingId(accountName, composed.greetingId());
+            }
             sendMessage(chatId, "✅ 投稿しました!\n" + url + "\n\n② 定型文: " + composed.part2TemplateIndex() + "番"
-                    + imageNoticeSuffix(result));
+                    + postNoticeSuffix(result));
         } catch (Exception e) {
             sendMessage(chatId, "❌ テンプレート投稿エラー: " + e.getMessage());
         }
@@ -588,8 +763,8 @@ public class BotHandler {
             sendMessage(chatId, "❌ 挨拶文を指定してください。");
             return;
         }
-        if (greetingText.length() > 120) {
-            sendMessage(chatId, "❌ 挨拶文は120文字以内で指定してください。");
+        if (greetingText.length() > MAX_GREETING_LENGTH) {
+            sendMessage(chatId, "❌ 挨拶文は" + MAX_GREETING_LENGTH + "文字以内で指定してください。");
             return;
         }
         if (db.addGreeting(greetingText)) {
@@ -597,6 +772,43 @@ public class BotHandler {
         } else {
             sendMessage(chatId, "❌ 挨拶文の登録に失敗しました。");
         }
+    }
+
+    private void handleAddGreetingsBulk(long chatId, String rawText) {
+        BulkGreetingParseResult parsed = parseBulkGreetings(rawText);
+        if (parsed.greetings().isEmpty()) {
+            StringBuilder sb = new StringBuilder("❌ 登録できる挨拶文がありません。\n")
+                    .append("1行 = 1つの挨拶文、最大 ")
+                    .append(MAX_BULK_GREETINGS)
+                    .append(" 件、各 ")
+                    .append(MAX_GREETING_LENGTH)
+                    .append(" 文字以内で送ってください。");
+            appendBulkSkipSummary(sb, parsed);
+            sendMessage(chatId, sb.toString());
+            return;
+        }
+
+        int inserted = db.addGreetings(parsed.greetings());
+        StringBuilder sb = new StringBuilder();
+        if (inserted == parsed.greetings().size()) {
+            sb.append("✅ 挨拶文を一括登録しました。");
+        } else {
+            sb.append("⚠️ 挨拶文の一括登録が一部失敗しました。");
+        }
+        sb.append("\n登録: ").append(inserted).append(" 件");
+        appendBulkSkipSummary(sb, parsed);
+
+        int previewCount = Math.min(5, parsed.greetings().size());
+        if (previewCount > 0) {
+            sb.append("\n\n登録内容プレビュー:");
+            for (int i = 0; i < previewCount; i++) {
+                sb.append("\n").append(i + 1).append(". ").append(parsed.greetings().get(i));
+            }
+            if (parsed.greetings().size() > previewCount) {
+                sb.append("\n...ほか ").append(parsed.greetings().size() - previewCount).append(" 件");
+            }
+        }
+        sendMessage(chatId, sb.toString());
     }
 
     private void handleGreetings(long chatId) {
@@ -613,6 +825,21 @@ public class BotHandler {
         sendMessage(chatId, sb.toString().trim());
     }
 
+    private void handleRemoveAllGreetings(long chatId) {
+        int before = db.getGreetings().size();
+        if (before == 0) {
+            sendMessage(chatId, "登録済みの挨拶文はありません。");
+            return;
+        }
+
+        int deleted = db.deleteAllGreetings();
+        if (deleted >= 0) {
+            sendMessage(chatId, "🧹 挨拶文を全削除しました。\n削除: " + deleted + " 件");
+        } else {
+            sendMessage(chatId, "❌ 挨拶文の全削除に失敗しました。");
+        }
+    }
+
     private void handleRemoveGreeting(long chatId, String rawNumber) {
         int number;
         try {
@@ -625,6 +852,61 @@ public class BotHandler {
             sendMessage(chatId, "🗑 挨拶文 " + number + " 番を削除しました。");
         } else {
             sendMessage(chatId, "❌ 指定された番号の挨拶文が見つかりません。/greetings で確認してください。");
+        }
+    }
+
+    private BulkGreetingParseResult parseBulkGreetings(String rawText) {
+        List<String> greetings = new ArrayList<>();
+        List<String> skippedDetails = new ArrayList<>();
+        int blankLines = 0;
+        int overLimitLines = 0;
+        int overflowLines = 0;
+
+        String normalized = rawText == null ? "" : rawText.replace("\r\n", "\n").replace('\r', '\n');
+        String[] lines = normalized.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String greeting = lines[i].trim();
+            int lineNumber = i + 1;
+            if (greeting.isBlank()) {
+                blankLines++;
+                continue;
+            }
+            if (greeting.length() > MAX_GREETING_LENGTH) {
+                overLimitLines++;
+                addBulkSkipDetail(skippedDetails, lineNumber + "行目: " + MAX_GREETING_LENGTH + "文字超過");
+                continue;
+            }
+            if (greetings.size() >= MAX_BULK_GREETINGS) {
+                overflowLines++;
+                addBulkSkipDetail(skippedDetails, lineNumber + "行目以降: " + MAX_BULK_GREETINGS + "件上限超過");
+                continue;
+            }
+            greetings.add(greeting);
+        }
+        return new BulkGreetingParseResult(greetings, blankLines, overLimitLines, overflowLines, skippedDetails);
+    }
+
+    private void addBulkSkipDetail(List<String> skippedDetails, String detail) {
+        if (skippedDetails.size() < 5) {
+            skippedDetails.add(detail);
+        }
+    }
+
+    private void appendBulkSkipSummary(StringBuilder sb, BulkGreetingParseResult parsed) {
+        if (parsed.blankLines() > 0) {
+            sb.append("\n空行スキップ: ").append(parsed.blankLines()).append(" 件");
+        }
+        if (parsed.overLimitLines() > 0) {
+            sb.append("\n文字数超過スキップ: ").append(parsed.overLimitLines()).append(" 件");
+        }
+        if (parsed.overflowLines() > 0) {
+            sb.append("\n上限超過スキップ: ").append(parsed.overflowLines()).append(" 件");
+        }
+        if (!parsed.skippedDetails().isEmpty()) {
+            sb.append("\nスキップ詳細:");
+            for (String detail : parsed.skippedDetails()) {
+                sb.append("\n- ").append(detail);
+            }
         }
     }
 
@@ -759,8 +1041,12 @@ public class BotHandler {
         return true;
     }
 
-    private String imageNoticeSuffix(TwitterBot.TweetPostResult result) {
-        return result.hasImageNotice() ? "\n\n⚠️ " + result.imageNotice() : "";
+    private String postNoticeSuffix(TwitterBot.TweetPostResult result) {
+        StringBuilder sb = new StringBuilder();
+        if (result.hasTextNotice()) {
+            sb.append("\n\n⚠️ ").append(result.textNotice());
+        }
+        return sb.toString();
     }
 
     private String normalizeAccountName(String rawName) {
@@ -781,8 +1067,8 @@ public class BotHandler {
         try {
             TwitterBot.TweetPostResult result = twitterBot.postTweet(text);
             String url = result.url();
-            db.saveTweet(url, text);
-            sendMessage(chatId, "✅ 投稿しました!\n" + url + imageNoticeSuffix(result));
+            db.saveTweet(url, result.postedText());
+            sendMessage(chatId, "✅ 投稿しました!\n" + url + postNoticeSuffix(result));
         } catch (Exception e) {
             sendMessage(chatId, "❌ 投稿エラー: " + e.getMessage());
         }
@@ -796,6 +1082,109 @@ public class BotHandler {
         } catch (Exception e) {
             sendMessage(chatId, "❌ 削除エラー: " + e.getMessage());
         }
+    }
+
+    private void sendDeleteTodayScheduledConfirm(long chatId) {
+        sendDeleteScheduledConfirm(chatId, LocalDate.now(), "今日", "/delete_today_scheduled");
+    }
+
+    private void sendDeleteYesterdayScheduledConfirm(long chatId) {
+        sendDeleteScheduledConfirm(chatId, LocalDate.now().minusDays(1), "昨日", "/delete_yesterday_scheduled");
+    }
+
+    private void sendDeleteScheduledConfirm(long chatId, LocalDate targetDate, String label, String executeCommand) {
+        String accountName = twitterBot.getUsername();
+        List<Database.ScheduledPostedTweetRecord> targets =
+                db.getPostedScheduledTweetsOnDate(chatId, accountName, targetDate);
+        if (targets.isEmpty()) {
+            sendMessage(chatId,
+                    label + "削除できる予約投稿済みツイートはありません。\n"
+                            + "対象は、このツールの予約投稿で" + label + "投稿済み、かつ現在のアカウント @"
+                            + accountName + " のURLだけです。\n"
+                            + "対象日: " + targetDate);
+            return;
+        }
+
+        sendMessageWithInlineKeyboard(chatId,
+                "⚠️ " + label + "の予約投稿済みツイート " + targets.size() + " 件を一括削除します。\n"
+                        + "対象: @" + accountName + "\n\n"
+                        + "対象日: " + targetDate + "\n"
+                        + "削除前に各ツイートの表示回数を取得し、投稿からの経過時間と一緒にレポートします。\n"
+                        + "この操作は元に戻せません。",
+                List.of(
+                        List.of(button("🧹 削除を実行", executeCommand)),
+                        List.of(button("キャンセル", "/menu_status"))
+                ));
+    }
+
+    private void handleDeleteTodayScheduled(long chatId) {
+        handleDeleteScheduled(chatId, LocalDate.now(), "今日");
+    }
+
+    private void handleDeleteYesterdayScheduled(long chatId) {
+        handleDeleteScheduled(chatId, LocalDate.now().minusDays(1), "昨日");
+    }
+
+    private void handleDeleteScheduled(long chatId, LocalDate targetDate, String label) {
+        String accountName = twitterBot.getUsername();
+        List<Database.ScheduledPostedTweetRecord> targets =
+                db.getPostedScheduledTweetsOnDate(chatId, accountName, targetDate);
+        if (targets.isEmpty()) {
+            sendMessage(chatId, label + "削除できる予約投稿済みツイートはありません。");
+            return;
+        }
+
+        int deleted = 0;
+        int failed = 0;
+        int impressionOk = 0;
+        int impressionFailed = 0;
+        StringBuilder details = new StringBuilder();
+
+        for (int i = 0; i < targets.size(); i++) {
+            Database.ScheduledPostedTweetRecord target = targets.get(i);
+            LocalDateTime postedAt = parseRecordTime(target);
+            String timing = postedAt != null
+                    ? postedAt.format(TIME_OF_DAY_FORMAT) + " / " + formatElapsed(postedAt)
+                    : "投稿時刻不明";
+
+            String impressionText;
+            try {
+                TwitterBot.TweetImpressionResult impressions =
+                        twitterBot.fetchTweetImpressions(target.url());
+                impressionOk++;
+                String rawImpressionText = impressions.rawText() != null ? impressions.rawText() : "";
+                impressionText = impressions.count() + " 表示"
+                        + (rawImpressionText.isBlank() ? "" : "（" + rawImpressionText + "）");
+            } catch (Exception e) {
+                impressionFailed++;
+                impressionText = "取得失敗: " + compactExceptionMessage(e);
+            }
+
+            try {
+                deleteWithReconnect(chatId, target.url());
+                db.markDeleted(target.url());
+                deleted++;
+                details.append(i + 1).append(". ✅ 削除成功\n");
+            } catch (Exception e) {
+                failed++;
+                details.append(i + 1).append(". ❌ 削除失敗: ")
+                        .append(compactExceptionMessage(e)).append("\n");
+            }
+            details.append("   投稿: ").append(timing).append("\n")
+                    .append("   表示回数: ").append(impressionText).append("\n")
+                    .append("   ").append(target.url()).append("\n\n");
+        }
+
+        String report = "🧹 " + label + "の予約投稿一括削除レポート\n"
+                + "対象: @" + accountName + "\n"
+                + "対象日: " + targetDate + "\n"
+                + "対象件数: " + targets.size() + " 件\n"
+                + "削除成功: " + deleted + " 件\n"
+                + "削除失敗: " + failed + " 件\n"
+                + "表示回数取得成功: " + impressionOk + " 件\n"
+                + "表示回数取得失敗: " + impressionFailed + " 件\n\n"
+                + details;
+        sendLongMessage(chatId, report.trim());
     }
 
     private void handleStatus(long chatId) {
@@ -840,6 +1229,107 @@ public class BotHandler {
         sendMessage(chatId, sb.toString().trim());
     }
 
+    private void deleteWithReconnect(long chatId, String url) throws Exception {
+        try {
+            twitterBot.deleteTweet(url);
+        } catch (Exception e) {
+            if (!twitterBot.isAlive()) {
+                sendMessage(chatId, "⚠️ Chrome が停止しました。再起動します...");
+                twitterBot.reconnect();
+                Thread.sleep(3000);
+                twitterBot.deleteTweet(url);
+                return;
+            }
+            throw e;
+        }
+    }
+
+    private LocalDateTime parseRecordTime(Database.ScheduledPostedTweetRecord record) {
+        LocalDateTime postedAt = parseDateTime(record.postedAt());
+        if (postedAt != null) return postedAt;
+        postedAt = parseDateTime(record.targetAt());
+        if (postedAt != null) return postedAt;
+        return parseDateTime(record.createdAt());
+    }
+
+    private LocalDateTime parseDateTime(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(value, SQLITE_DATETIME_FORMAT);
+        } catch (DateTimeParseException ignored) {
+            // target_at は ISO-8601 形式で保存される
+        }
+        try {
+            return LocalDateTime.parse(value);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    private String formatElapsed(LocalDateTime postedAt) {
+        Duration elapsed = Duration.between(postedAt, LocalDateTime.now());
+        if (elapsed.isNegative()) {
+            return "0分経過";
+        }
+        long minutes = elapsed.toMinutes();
+        if (minutes < 60) {
+            return minutes + "分経過";
+        }
+        long hours = elapsed.toHours();
+        long restMinutes = minutes % 60;
+        if (hours < 24) {
+            return restMinutes == 0
+                    ? hours + "時間経過"
+                    : hours + "時間" + restMinutes + "分経過";
+        }
+        long days = elapsed.toDays();
+        long restHours = hours % 24;
+        return restHours == 0
+                ? days + "日経過"
+                : days + "日" + restHours + "時間経過";
+    }
+
+    private String compactExceptionMessage(Exception e) {
+        String message = e.getMessage();
+        if (message == null || message.isBlank()) {
+            message = e.getClass().getSimpleName();
+        }
+        message = message.split("\\R", 2)[0].trim();
+        return message.length() > 160 ? message.substring(0, 160) + "..." : message;
+    }
+
+    private void sendLongMessage(long chatId, String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        String[] lines = text.split("\\R", -1);
+        StringBuilder chunk = new StringBuilder();
+        for (String line : lines) {
+            int additional = line.length() + 1;
+            if (chunk.length() > 0 && chunk.length() + additional > TELEGRAM_MESSAGE_CHUNK_LIMIT) {
+                sendMessage(chatId, chunk.toString().trim());
+                chunk.setLength(0);
+            }
+            if (line.length() > TELEGRAM_MESSAGE_CHUNK_LIMIT) {
+                if (chunk.length() > 0) {
+                    sendMessage(chatId, chunk.toString().trim());
+                    chunk.setLength(0);
+                }
+                for (int start = 0; start < line.length(); start += TELEGRAM_MESSAGE_CHUNK_LIMIT) {
+                    int end = Math.min(line.length(), start + TELEGRAM_MESSAGE_CHUNK_LIMIT);
+                    sendMessage(chatId, line.substring(start, end));
+                }
+            } else {
+                chunk.append(line).append('\n');
+            }
+        }
+        if (chunk.length() > 0) {
+            sendMessage(chatId, chunk.toString().trim());
+        }
+    }
+
     private void handleShadowBan(long chatId) {
         try {
             BanCheckContext ctx = new BanCheckContext(
@@ -853,14 +1343,19 @@ public class BotHandler {
 
     private String helpText() {
         return "🤖 AutoTweetWork Bot\n\n"
+                + "下部の「" + MENU_BUTTON_TEXT + "」ボタン、/、menu、メニュー でメニューを表示できます。\n\n"
                 + "/menu              — ボタンメニューを表示\n"
                 + "/start, /batch     — 一括スケジュールウィザード\n"
                 + "/post              — 挨拶文 + 定型文で投稿\n"
                 + "/tweet <テキスト>  — 即時投稿\n"
                 + "/addgreeting <文>  — 挨拶文を登録\n"
+                + "/addgreetings      — 挨拶文を改行区切りで一括登録\n"
                 + "/greetings         — 挨拶文一覧\n"
                 + "/removegreeting <番号> — 挨拶文を削除\n"
+                + "/removegreetings_all_confirm — 挨拶文を全削除\n"
                 + "/delete <URL>      — ツイート削除\n"
+                + "/delete_today_scheduled_confirm — 今日の予約投稿済みツイートを一括削除\n"
+                + "/delete_yesterday_scheduled_confirm — 昨日の予約投稿済みツイートを一括削除\n"
                 + "/status            — 本日のスケジュール状況\n"
                 + "/list              — 予約一覧 + 直近履歴\n"
                 + "/cancel            — ウィザードをキャンセル（どの手順でも即中断）\n"
@@ -897,10 +1392,10 @@ public class BotHandler {
      */
     static String validateInterval(String text) {
         if (text == null || !text.trim().matches("^\\d+$"))
-            return "⚠️ 投稿間隔は0 または 15〜240の数字で入力してください（0=15〜25分ランダム、例：30）";
+            return "⚠️ 投稿間隔は0 または 15〜240の数字で入力してください（0=5〜10分ランダム、例：30）";
         int v = Integer.parseInt(text.trim());
         if (v != 0 && (v < 15 || v > 240))
-            return "⚠️ 投稿間隔は0 または 15〜240の数字で入力してください（0=15〜25分ランダム、例：30）";
+            return "⚠️ 投稿間隔は0 または 15〜240の数字で入力してください（0=5〜10分ランダム、例：30）";
         return null;
     }
 
@@ -936,17 +1431,32 @@ public class BotHandler {
         return t.startsWith("https://x.com/") || t.startsWith("https://twitter.com/");
     }
 
-    private boolean isMenuNavigation(String text) {
+    private boolean isTopMenuRequest(String text) {
         return text.equals("/menu")
+                || text.equals("/")
+                || text.equals("メニュー")
+                || text.equalsIgnoreCase("menu")
+                || text.equals(MENU_BUTTON_TEXT);
+    }
+
+    private boolean isMenuNavigation(String text) {
+        return isTopMenuRequest(text)
                 || text.equals("/menu_accounts")
                 || text.equals("/menu_greetings")
                 || text.equals("/menu_status")
                 || text.equals("/use_select")
                 || text.equals("/removeaccount_select")
                 || text.equals("/removegreeting_select")
+                || text.equals("/removegreetings_all_confirm")
+                || text.equals("/removegreetings_all")
+                || text.equals("/delete_today_scheduled_confirm")
+                || text.equals("/delete_today_scheduled")
+                || text.equals("/delete_yesterday_scheduled_confirm")
+                || text.equals("/delete_yesterday_scheduled")
                 || text.equals("/tweet_prompt")
                 || text.equals("/addaccount_prompt")
                 || text.equals("/addgreeting_prompt")
+                || text.equals("/addgreetings_prompt")
                 || text.equals("/delete_prompt");
     }
 
@@ -990,7 +1500,9 @@ public class BotHandler {
     public void sendMessage(long chatId, String text) {
         try {
             String encoded = URLEncoder.encode(text, StandardCharsets.UTF_8);
-            String url = BASE_URL + token + "/sendMessage?chat_id=" + chatId + "&text=" + encoded;
+            String url = BASE_URL + token + "/sendMessage?chat_id=" + chatId
+                    + "&text=" + encoded
+                    + "&reply_markup=" + URLEncoder.encode(buildPersistentMenuKeyboardJson(), StandardCharsets.UTF_8);
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
                     .timeout(Duration.ofSeconds(10))
@@ -998,6 +1510,33 @@ public class BotHandler {
             http.send(req, HttpResponse.BodyHandlers.ofString());
         } catch (Exception e) {
             System.err.println("[Bot] sendMessage エラー: " + e.getMessage());
+        }
+    }
+
+    private void configureBotCommands() {
+        try {
+            String commands = "["
+                    + "{\"command\":\"menu\",\"description\":\"メニューを表示\"},"
+                    + "{\"command\":\"post\",\"description\":\"テンプレート投稿\"},"
+                    + "{\"command\":\"batch\",\"description\":\"予約投稿を開始\"},"
+                    + "{\"command\":\"status\",\"description\":\"本日の予約状況\"},"
+                    + "{\"command\":\"list\",\"description\":\"予約一覧\"},"
+                    + "{\"command\":\"delete_today_scheduled_confirm\",\"description\":\"今日の予約投稿を一括削除\"},"
+                    + "{\"command\":\"delete_yesterday_scheduled_confirm\",\"description\":\"昨日の予約投稿を一括削除\"},"
+                    + "{\"command\":\"help\",\"description\":\"コマンド一覧\"}"
+                    + "]";
+            String url = BASE_URL + token + "/setMyCommands?commands="
+                    + URLEncoder.encode(commands, StandardCharsets.UTF_8);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .GET().build();
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() != 200) {
+                System.err.println("[Bot] setMyCommands HTTP " + res.statusCode() + ": " + res.body());
+            }
+        } catch (Exception e) {
+            System.err.println("[Bot] setMyCommands エラー: " + e.getMessage());
         }
     }
 
@@ -1050,6 +1589,11 @@ public class BotHandler {
         }
         sb.append("]}");
         return sb.toString();
+    }
+
+    private String buildPersistentMenuKeyboardJson() {
+        return "{\"keyboard\":[[{\"text\":\"" + jsonEscape(MENU_BUTTON_TEXT)
+                + "\"}]],\"resize_keyboard\":true,\"is_persistent\":true,\"one_time_keyboard\":false}";
     }
 
     private String jsonEscape(String value) {

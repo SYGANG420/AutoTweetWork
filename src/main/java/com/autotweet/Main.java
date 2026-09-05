@@ -16,6 +16,16 @@ import java.util.List;
 public class Main {
 
     public static void main(String[] args) throws Exception {
+        try (SingleInstanceLock instanceLock = SingleInstanceLock.acquireGlobal()) {
+            System.out.println("[Startup] Single instance lock acquired: " + instanceLock.path());
+            run(args);
+        } catch (SingleInstanceLock.AlreadyRunningException e) {
+            System.err.println(e.getMessage());
+            System.exit(2);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
         String envProfilePath = Config.getChromeProfilePath();
         String envTwitterUser = Config.getTwitterUsername();
         String botToken       = Config.getTelegramBotToken();
@@ -72,7 +82,7 @@ public class Main {
                 String tweetText = "AutoTweetWork テスト投稿 [" + System.currentTimeMillis() + "]";
                 TwitterBot.TweetPostResult postResult = twitterBot.postTweet(tweetText);
                 String tweetUrl = postResult.url();
-                db.saveTweet(tweetUrl, tweetText);
+                db.saveTweet(tweetUrl, postResult.postedText());
 
                 System.out.println();
                 System.out.println("==========================================");

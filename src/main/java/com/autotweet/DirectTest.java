@@ -21,7 +21,7 @@ import java.util.concurrent.Executors;
  *   T5  DB 履歴確認
  *   T6  ConversationSession 状態遷移（confirmText / batchConfirmText / reset）
  *   T7  calcBatchCount 計算（通常・跨日）
- *   T8  TweetScheduler 1日上限チェック（50件超 → エラー）
+ *   T8  TweetScheduler 1日上限チェック（200件超 → エラー）
  *   T9  TweetScheduler 一括スケジュール + cancelAllPending
  */
 public class DirectTest {
@@ -91,7 +91,7 @@ public class DirectTest {
             testBatchCount();
 
             // ===================== T8: スケジューラー上限チェック =====================
-            section("T8: TweetScheduler 上限チェック（50件超）");
+            section("T8: TweetScheduler 上限チェック（200件超）");
             testSchedulerLimit(scheduler, db);
 
             // ===================== T9: 一括スケジュール + キャンセル =====================
@@ -150,7 +150,7 @@ public class DirectTest {
         try {
             TwitterBot.TweetPostResult result = bot.postTweet(text);
             String url = result.url();
-            db.saveTweet(url, text);
+            db.saveTweet(url, result.postedText());
             System.out.println("  投稿URL    : " + url);
             if (url != null && (url.contains("x.com") || url.contains("twitter.com"))) {
                 pass("投稿", "URL取得成功: " + url);
@@ -308,23 +308,23 @@ public class DirectTest {
         // 前回テストのゴミを消す
         db.cancelAllScheduled(chatId);
 
-        // 9:00〜22:00, 15分 → 780/15+1=53件 → 50件上限超過
+        // 9:00〜12:20, 1分 → 200/1+1=201件 → 200件上限超過
         LocalTime start    = LocalTime.of(9, 0);
-        LocalTime end      = LocalTime.of(22, 0);
-        int       interval = 15;
+        LocalTime end      = LocalTime.of(12, 20);
+        int       interval = 1;
         String err = scheduler.scheduleBatch(chatId, start, end, interval,
                 fixedTimes(start, end, interval),
                 ConversationSession.BatchContentMode.MANUAL,
                 List.of("テスト"), 0);
 
         if (err != null && err.contains("上限")) {
-            pass("T8 上限チェック(53件)", "エラー検知: " + err.substring(0, Math.min(err.length(), 50)));
+            pass("T8 上限チェック(201件)", "エラー検知: " + err.substring(0, Math.min(err.length(), 50)));
         } else if (err == null) {
             // スケジュールが通ってしまった場合はキャンセルしてFAIL
             scheduler.cancelAllPending(chatId);
-            fail("T8 上限チェック(53件)", "53件なのにエラーが返らなかった");
+            fail("T8 上限チェック(201件)", "201件なのにエラーが返らなかった");
         } else {
-            fail("T8 上限チェック(53件)", "予期せぬエラー内容: " + err);
+            fail("T8 上限チェック(201件)", "予期せぬエラー内容: " + err);
         }
     }
 
@@ -375,7 +375,7 @@ public class DirectTest {
             // 投稿（postTweet 内でプロファイルページに遷移済み）
             TwitterBot.TweetPostResult result = bot.postTweet(text);
             url = result.url();
-            db.saveTweet(url, text);
+            db.saveTweet(url, result.postedText());
             System.out.println("  投稿URL: " + url);
 
             if (url == null || !url.contains("x.com")) {

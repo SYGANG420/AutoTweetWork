@@ -12,7 +12,6 @@ import java.awt.datatransfer.StringSelection;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -38,19 +37,12 @@ public class TwitterBot {
                     + "or contains(@data-testid,'close')]";
     private static final String INPUT_VALIDATION_ABORT_MESSAGE =
             "入力内容の検証に失敗したため投稿を中止しました";
-    private static final Path POST_IMAGE_PNG = Path.of("templates", "post_image.png");
-    private static final Path POST_IMAGE_JPG = Path.of("templates", "post_image.jpg");
-    private static final int IMAGE_ATTACH_MAX_ATTEMPTS = 3;
-    private static final int IMAGE_PREVIEW_WAIT_SECONDS = 10;
-    private static final int IMAGE_ATTACH_RETRY_DELAY_MS = 1200;
     private static final int IMPRESSION_WAIT_SECONDS = 10;
     private static final Pattern IMPRESSION_NUMBER_PATTERN =
             Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*([KkMmBb万億]?)");
-    private static final String IMAGE_FILE_INPUT_CSS =
-            "input[data-testid='fileInput'][type='file'], input[type='file'][accept*='image'], input[type='file']";
-    private static final String IMAGE_PREVIEW_CSS =
-            "[data-testid='attachments'], [data-testid='tweetPhoto'], [data-testid='mediaPreview'], "
-                    + "[data-testid='removeMedia'], img[src^='blob:']";
+    private static final int POST_SUCCESS_WAIT_SECONDS = 25;
+    private static final int POST_URL_VERIFY_ATTEMPTS = 5;
+    private static final int POST_URL_VERIFY_DELAY_MS = 2000;
 
     // Natural typing tuning values. Adjust these to change typing behavior.
     private static final int TYPE_DELAY_MIN_MS = 55;
@@ -157,6 +149,14 @@ public class TwitterBot {
      * ツイートを投稿し、投稿されたツイートのURLを返す
      */
     public TweetPostResult postTweet(String text) throws Exception {
+        TweetTextPreparer.PreparedText preparedText = TweetTextPreparer.prepare(text);
+        if (preparedText.truncated()) {
+            log("[TextLimit] 本文が長いため末尾を切り詰めます: weight="
+                    + preparedText.originalWeight() + " -> " + preparedText.finalWeight()
+                    + " limit=" + TweetTextPreparer.WEIGHTED_TEXT_LIMIT
+                    + " safeLimit=" + TweetTextPreparer.WEIGHTED_TEXT_SAFE_LIMIT);
+            log("[TextLimit] 切り詰め後プレビュー: " + previewForLog(preparedText.content()));
+        }
         ensureAlive();
         log("ホームに移動...");
         driver.get(X_HOME);
@@ -172,21 +172,19 @@ public class TwitterBot {
 
         dismissInterruptionPopups("home_loaded");
 
-        // ツイート作成ボタン（サイドバー）
-        WebElement composeBtn = waitClickable("[data-testid='SideNav_NewTweet_Button']");
-        humanDelay();
-        composeBtn.click();
-        log("ツイート作成ボタンをクリック");
-        screenshot("01_after_compose_click");
+        String previousLatestTweetUrl = fetchLatestTweetUrlQuietly();
+        if (previousLatestTweetUrl != null) {
+            log("[PostCheck] 投稿前の最新URL: " + previousLatestTweetUrl);
+        } else {
+            log("[PostCheck] 投稿前の最新URLは取得できませんでした。本文照合で投稿成否を確認します");
+        }
+        driver.get(X_HOME);
 
-        // テキストエリアが出るまで待機
-        WebElement textarea = wait.until(ExpectedConditions.elementToBeClickable(
-                By.cssSelector("[data-testid='tweetTextarea_0']")));
+        ComposeTarget composeTarget = openTweetComposer();
+        WebElement textarea = composeTarget.textarea();
         humanDelay();
         screenshot("02_textarea_visible");
 
-        ImageAttachmentResult imageAttachment = attachPostImageIfAvailable();
-        screenshot("02_after_image_attach");
         textarea = wait.until(ExpectedConditions.elementToBeClickable(
                 By.cssSelector("[data-testid='tweetTextarea_0']")));
 
@@ -196,7 +194,7 @@ public class TwitterBot {
         Thread.sleep(300);
         ((JavascriptExecutor) driver).executeScript("arguments[0].click();", textarea);
         humanDelay();
-        String normalizedText = normalizeLineEndings(text);
+        String normalizedText = preparedText.content();
         try {
             typeTextNaturally(normalizedText);
             verifyTweetTextareaText(textarea, normalizedText);
@@ -216,22 +214,29 @@ public class TwitterBot {
         // 送信ボタンを探す（tweetButton → tweetButtonInline の順）
         WebElement submitBtn = findSubmitButton();
         log("送信ボタン発見: " + submitBtn.getAttribute("data-testid"));
+        verifySubmitButtonEnabled(submitBtn);
         submitBtn.click();
         log("ツイート送信完了");
-        humanDelay();
+        if (composeTarget.waitForClose()) {
+            waitForComposeToClose(textarea);
+        } else {
+            log("[PostCheck] ホーム上部投稿欄のため、compose閉鎖確認をスキップします");
+        }
         screenshot("04_after_submit");
 
         // プロファイルページでURL取得。Chrome が死んでいたら再起動して再試行
         try {
-            String url = fetchLatestTweetUrl();
-            return new TweetPostResult(url, imageAttachment.status(), imageAttachment.imagePath());
+            LatestTweet latest = waitForNewLatestTweet(previousLatestTweetUrl, normalizedText);
+            return new TweetPostResult(latest.url(), preparedText.truncated(), normalizedText,
+                    preparedText.originalWeight(), preparedText.finalWeight());
         } catch (Exception e) {
             if (!isAlive()) {
                 log("Chrome がURL取得中に停止 — 再起動して再試行します...");
                 reconnect();
                 Thread.sleep(3000);
-                String url = fetchLatestTweetUrl();
-                return new TweetPostResult(url, imageAttachment.status(), imageAttachment.imagePath());
+                LatestTweet latest = waitForNewLatestTweet(previousLatestTweetUrl, normalizedText);
+                return new TweetPostResult(latest.url(), preparedText.truncated(), normalizedText,
+                        preparedText.originalWeight(), preparedText.finalWeight());
             }
             throw e;
         }
@@ -385,18 +390,16 @@ public class TwitterBot {
         }
     }
 
-    public record TweetPostResult(String url, ImageAttachmentStatus imageStatus, String imagePath) {
-        public boolean hasImageNotice() {
-            return imageStatus == ImageAttachmentStatus.NOT_FOUND
-                    || imageStatus == ImageAttachmentStatus.FAILED;
+    public record TweetPostResult(String url, boolean textTruncated, String postedText,
+                                  int originalTextWeight, int postedTextWeight) {
+        public boolean hasTextNotice() {
+            return textTruncated;
         }
 
-        public String imageNotice() {
-            if (imageStatus == ImageAttachmentStatus.NOT_FOUND) {
-                return "画像が見つからないためテキストのみで投稿しました";
-            }
-            if (imageStatus == ImageAttachmentStatus.FAILED) {
-                return "画像の添付に失敗したため、テキストのみで投稿しました";
+        public String textNotice() {
+            if (textTruncated) {
+                return "本文が長かったため末尾を切り詰めて投稿しました"
+                        + "（" + originalTextWeight + "→" + postedTextWeight + "）";
             }
             return "";
         }
@@ -404,13 +407,8 @@ public class TwitterBot {
 
     public record TweetImpressionResult(long count, String rawText, String source) {}
 
-    public enum ImageAttachmentStatus {
-        ATTACHED,
-        NOT_FOUND,
-        FAILED
-    }
-
-    private record ImageAttachmentResult(ImageAttachmentStatus status, String imagePath) {}
+    private record LatestTweet(String url, String text) {}
+    private record ComposeTarget(WebElement textarea, boolean waitForClose) {}
 
     // ===================== PRIVATE =====================
 
@@ -479,90 +477,6 @@ public class TwitterBot {
         if (first != null && !first.isBlank()) return first;
         if (second != null && !second.isBlank()) return second;
         return "";
-    }
-
-    private ImageAttachmentResult attachPostImageIfAvailable() throws InterruptedException {
-        Path imagePath = resolvePostImagePath();
-        if (imagePath == null) {
-            log("[Image] post_image.png / post_image.jpg が見つかりません。テキストのみで投稿します");
-            return new ImageAttachmentResult(ImageAttachmentStatus.NOT_FOUND, null);
-        }
-
-        String absolutePath = imagePath.toAbsolutePath().normalize().toString();
-        log("[Image] 添付画像を検出: " + absolutePath);
-
-        for (int attempt = 1; attempt <= IMAGE_ATTACH_MAX_ATTEMPTS; attempt++) {
-            try {
-                WebElement fileInput = findImageFileInput();
-                if (fileInput == null) {
-                    log("[Image] file input が見つかりません: attempt=" + attempt);
-                } else {
-                    revealFileInput(fileInput);
-                    fileInput.sendKeys(absolutePath);
-                    log("[Image] file input へ画像パスを送信: attempt=" + attempt);
-                    if (waitForImagePreview()) {
-                        log("[Image] 画像プレビューを確認しました: " + absolutePath);
-                        return new ImageAttachmentResult(ImageAttachmentStatus.ATTACHED, absolutePath);
-                    }
-                    log("[Image] 画像プレビューを確認できません: attempt=" + attempt);
-                }
-            } catch (Exception e) {
-                log("[Image] 添付試行エラー: attempt=" + attempt + " "
-                        + e.getClass().getSimpleName() + ": " + e.getMessage());
-            }
-
-            if (attempt < IMAGE_ATTACH_MAX_ATTEMPTS) {
-                log("[Image] 画像添付をリトライします: nextAttempt=" + (attempt + 1));
-                Thread.sleep(IMAGE_ATTACH_RETRY_DELAY_MS);
-            }
-        }
-
-        log("[Image] 画像の添付に失敗しました。テキストのみで投稿を続行します: " + absolutePath);
-        return new ImageAttachmentResult(ImageAttachmentStatus.FAILED, absolutePath);
-    }
-
-    private Path resolvePostImagePath() {
-        if (Files.isRegularFile(POST_IMAGE_PNG)) {
-            return POST_IMAGE_PNG;
-        }
-        if (Files.isRegularFile(POST_IMAGE_JPG)) {
-            return POST_IMAGE_JPG;
-        }
-        return null;
-    }
-
-    private WebElement findImageFileInput() {
-        List<WebElement> inputs = driver.findElements(By.cssSelector(IMAGE_FILE_INPUT_CSS));
-        for (WebElement input : inputs) {
-            try {
-                String type = input.getAttribute("type");
-                if ("file".equalsIgnoreCase(type)) {
-                    return input;
-                }
-            } catch (StaleElementReferenceException ignored) {
-                // DOM更新中の stale は次の input を見る
-            }
-        }
-        return null;
-    }
-
-    private void revealFileInput(WebElement fileInput) {
-        ((JavascriptExecutor) driver).executeScript(
-                "arguments[0].style.display='block';"
-                        + "arguments[0].style.visibility='visible';"
-                        + "arguments[0].style.opacity=1;"
-                        + "arguments[0].style.width='1px';"
-                        + "arguments[0].style.height='1px';",
-                fileInput);
-    }
-
-    private boolean waitForImagePreview() {
-        try {
-            WebDriverWait imageWait = new WebDriverWait(driver, Duration.ofSeconds(IMAGE_PREVIEW_WAIT_SECONDS));
-            return Boolean.TRUE.equals(imageWait.until(d -> hasDisplayedElement(By.cssSelector(IMAGE_PREVIEW_CSS))));
-        } catch (TimeoutException e) {
-            return false;
-        }
     }
 
     private boolean hasDisplayedElement(By by) {
@@ -811,19 +725,112 @@ public class TwitterBot {
         Thread.sleep(minMs + random.nextInt(range));
     }
 
+    private ComposeTarget openTweetComposer() throws InterruptedException {
+        List<By> composeButtonSelectors = List.of(
+                By.cssSelector("[data-testid='SideNav_NewTweet_Button']"),
+                By.cssSelector("a[href='/compose/post']")
+        );
+
+        for (By selector : composeButtonSelectors) {
+            try {
+                WebElement composeButton = waitShort.until(ExpectedConditions.elementToBeClickable(selector));
+                humanDelay();
+                clickPopupElement(composeButton);
+                log("[PostStart] 投稿作成ボタンをクリック: " + selector);
+                screenshot("01_after_compose_click");
+                WebElement textarea = wait.until(ExpectedConditions.elementToBeClickable(
+                        By.cssSelector("[data-testid='tweetTextarea_0']")));
+                return new ComposeTarget(textarea, true);
+            } catch (TimeoutException e) {
+                log("[PostStart] 投稿作成ボタンなし: " + selector);
+            }
+        }
+
+        WebElement inlineTextarea = findVisibleTweetTextarea();
+        if (inlineTextarea != null) {
+            log("[PostStart] ホーム上部の投稿欄を使用します");
+            screenshot("01_inline_composer");
+            return new ComposeTarget(inlineTextarea, false);
+        }
+
+        screenshot("00_compose_unavailable");
+        throw new IllegalStateException("投稿作成UIが見つかりません。@"
+                + username
+                + " のChromeプロファイルでXにログイン済みか、アカウント制限/ロック画面が出ていないか確認してください。URL: "
+                + driver.getCurrentUrl());
+    }
+
+    private WebElement findVisibleTweetTextarea() {
+        List<WebElement> textareas = driver.findElements(By.cssSelector("[data-testid='tweetTextarea_0']"));
+        for (WebElement textarea : textareas) {
+            try {
+                if (textarea.isDisplayed() && textarea.isEnabled()) {
+                    return textarea;
+                }
+            } catch (StaleElementReferenceException ignored) {
+                // DOM更新中の stale は次を見る
+            }
+        }
+        return null;
+    }
+
     /**
      * 送信ボタンを探す（tweetButton と tweetButtonInline の両方に対応）
      */
     private WebElement findSubmitButton() {
-        // まず data-testid に "tweetButton" を含むボタンをすべて探す
         try {
-            return wait.until(ExpectedConditions.elementToBeClickable(
-                    By.xpath("//*[contains(@data-testid,'tweetButton') and not(@disabled)]")));
+            return wait.until(d -> {
+                List<WebElement> buttons = d.findElements(By.xpath("//*[contains(@data-testid,'tweetButton')]"));
+                for (WebElement button : buttons) {
+                    if (isSubmitButtonEnabled(button)) {
+                        return button;
+                    }
+                }
+                return null;
+            });
         } catch (TimeoutException e) {
-            log("警告: 送信ボタンが無効 or 未発見。ボタンの状態を確認します...");
-            // disabled でも見つけてクリック（テキスト未入力の場合のデバッグ用）
-            return wait.until(ExpectedConditions.presenceOfElementLocated(
-                    By.xpath("//*[contains(@data-testid,'tweetButton')]")));
+            logSubmitButtonStates();
+            throw new IllegalStateException("投稿ボタンが無効です。本文が長すぎる可能性があります");
+        }
+    }
+
+    private void verifySubmitButtonEnabled(WebElement submitBtn) {
+        if (!isSubmitButtonEnabled(submitBtn)) {
+            logSubmitButtonStates();
+            throw new IllegalStateException("投稿ボタンが無効です。投稿を中止しました");
+        }
+    }
+
+    private boolean isSubmitButtonEnabled(WebElement button) {
+        try {
+            return PostSubmitVerifier.isSubmitButtonEnabled(new PostSubmitVerifier.SubmitButtonState(
+                    button.isDisplayed(),
+                    button.isEnabled(),
+                    button.getAttribute("disabled"),
+                    button.getAttribute("aria-disabled")));
+        } catch (StaleElementReferenceException e) {
+            return false;
+        }
+    }
+
+    private void logSubmitButtonStates() {
+        List<WebElement> buttons = driver.findElements(By.xpath("//*[contains(@data-testid,'tweetButton')]"));
+        if (buttons.isEmpty()) {
+            log("[PostCheck] tweetButton が見つかりません");
+            return;
+        }
+        for (int i = 0; i < buttons.size(); i++) {
+            WebElement button = buttons.get(i);
+            try {
+                log("[PostCheck] tweetButton[" + i + "] data-testid=" + button.getAttribute("data-testid")
+                        + " displayed=" + button.isDisplayed()
+                        + " enabled=" + button.isEnabled()
+                        + " disabled=" + button.getAttribute("disabled")
+                        + " aria-disabled=" + button.getAttribute("aria-disabled")
+                        + " text=" + button.getText());
+            } catch (StaleElementReferenceException e) {
+                log("[PostCheck] tweetButton[" + i + "] stale");
+            }
         }
     }
 
@@ -932,17 +939,88 @@ public class TwitterBot {
      * プロファイルページを開いて最初のツイートのパーマリンクURLを返す
      */
     private String fetchLatestTweetUrl() throws InterruptedException {
+        return fetchLatestTweet().url();
+    }
+
+    private LatestTweet fetchLatestTweet() throws InterruptedException {
         log("プロファイルページへ移動 (@" + username + ")");
         driver.get("https://x.com/" + username);
 
-        WebElement timeLink = wait.until(ExpectedConditions.presenceOfElementLocated(
-                By.xpath("(//article[@data-testid='tweet'])[1]//time/parent::a")));
+        WebElement article = wait.until(ExpectedConditions.presenceOfElementLocated(
+                By.xpath("(//article[@data-testid='tweet'])[1]")));
+        WebElement timeLink = article.findElement(By.xpath(".//time/parent::a"));
 
         String href = timeLink.getAttribute("href");
         if (href != null && !href.startsWith("http")) {
             href = "https://x.com" + href;
         }
-        return href;
+        return new LatestTweet(href, article.getText());
+    }
+
+    private String fetchLatestTweetUrlQuietly() throws InterruptedException {
+        try {
+            return fetchLatestTweetUrl();
+        } catch (Exception e) {
+            log("[PostCheck] 投稿前URL取得をスキップ: " + e.getClass().getSimpleName() + ": " + compactMessage(e));
+            return null;
+        }
+    }
+
+    private void waitForComposeToClose(WebElement submittedTextarea) {
+        try {
+            WebDriverWait submitWait = new WebDriverWait(driver, Duration.ofSeconds(POST_SUCCESS_WAIT_SECONDS));
+            submitWait.until(d -> PostSubmitVerifier.isSubmittedComposeClosed(
+                    new PostSubmitVerifier.ComposeCloseState(
+                            isElementDisplayed(submittedTextarea),
+                            hasDisplayedElement(By.cssSelector("[data-testid='tweetTextarea_0']")))));
+            log("[PostCheck] 投稿作成画面が閉じたことを確認しました");
+        } catch (TimeoutException e) {
+            screenshot("04_submit_still_open");
+            throw new IllegalStateException("送信後も投稿作成画面が閉じませんでした。投稿に失敗した可能性があります");
+        }
+    }
+
+    private boolean isElementDisplayed(WebElement element) {
+        if (element == null) {
+            return false;
+        }
+        try {
+            return element.isDisplayed();
+        } catch (NoSuchElementException | StaleElementReferenceException e) {
+            return false;
+        }
+    }
+
+    private LatestTweet waitForNewLatestTweet(String previousUrl, String expectedText) throws InterruptedException {
+        Exception lastFailure = null;
+        for (int attempt = 1; attempt <= POST_URL_VERIFY_ATTEMPTS; attempt++) {
+            try {
+                LatestTweet latest = fetchLatestTweet();
+                log("[PostCheck] 投稿後最新URL確認: attempt=" + attempt + " url=" + latest.url());
+                PostSubmitVerifier.verifyNewTweet(previousUrl, latest.url(), latest.text(), expectedText);
+                return latest;
+            } catch (Exception e) {
+                lastFailure = e;
+                log("[PostCheck] 新規投稿確認リトライ: attempt=" + attempt + " "
+                        + e.getClass().getSimpleName() + ": " + compactMessage(e));
+                if (attempt < POST_URL_VERIFY_ATTEMPTS) {
+                    Thread.sleep(POST_URL_VERIFY_DELAY_MS);
+                }
+            }
+        }
+        throw new IllegalStateException("投稿後の新規ツイート確認に失敗しました: " + compactMessage(lastFailure), lastFailure);
+    }
+
+    private String compactMessage(Exception e) {
+        if (e == null) {
+            return "unknown";
+        }
+        String message = e.getMessage();
+        if (message == null || message.isBlank()) {
+            message = e.getClass().getSimpleName();
+        }
+        message = message.split("\\R", 2)[0].trim();
+        return message.length() > 160 ? message.substring(0, 160) + "..." : message;
     }
 
     /** CSS セレクターでクリック可能になるまで待機 */

@@ -17,6 +17,7 @@ public class ConversationSession {
         WAITING_TWEET_TEXT,      // ボタン起点の手入力投稿本文待ち
         WAITING_ADD_ACCOUNT,     // ボタン起点のアカウント名待ち
         WAITING_ADD_GREETING,    // ボタン起点の挨拶文待ち
+        WAITING_ADD_GREETINGS_BULK, // ボタン起点の挨拶文一括登録待ち
         WAITING_DELETE_URL,      // ボタン起点の削除URL待ち
 
         // ---- 一括スケジュールウィザード ----
@@ -91,7 +92,7 @@ public class ConversationSession {
         int count = calcBatchCount();
         int patterns = batchContents != null ? batchContents.size() : 0;
         String intervalText = batchIntervalMinutes == 0
-                ? "15〜25分ランダム"
+                ? "5〜10分ランダム"
                 : batchIntervalMinutes + "分ごと";
         String contentText = batchContentMode == BatchContentMode.TEMPLATE
                 ? "/postと同じ自動組み立て"

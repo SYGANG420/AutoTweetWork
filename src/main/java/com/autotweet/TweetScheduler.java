@@ -16,12 +16,15 @@ import java.util.function.BiConsumer;
  */
 public class TweetScheduler {
 
-    private static final int MAX_DAILY = 50;
+    private static final int MAX_DAILY = 200;
     private static final int LOW_IMPRESSION_THRESHOLD = 10;
     private static final DateTimeFormatter SQLITE_DATETIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter TIME_OF_DAY_FORMAT =
             DateTimeFormatter.ofPattern("HH:mm");
+    private static final int MIN_SCHEDULE_LEAD_SECONDS = 30;
+
+    record BatchTarget(LocalTime scheduledTime, LocalDateTime targetAt) {}
 
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(10);
     private final ExecutorService seleniumExecutor;
@@ -54,6 +57,65 @@ public class TweetScheduler {
     }
 
     // ===================== 1件予約 =====================
+
+    public void restorePendingSchedules() {
+        List<Database.PendingScheduledRecord> pending = db.getRestorablePendingScheduled();
+        if (pending.isEmpty()) {
+            return;
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        int restored = 0;
+        int ignored = 0;
+
+        for (Database.PendingScheduledRecord record : pending) {
+            LocalDateTime target = parseTargetAt(record.targetAt());
+            if (target == null || !target.isAfter(now.plusSeconds(30))) {
+                ignored++;
+                continue;
+            }
+
+            ConversationSession.BatchContentMode contentMode = parseContentMode(record.contentMode(), record.content());
+            long delaySec = ChronoUnit.SECONDS.between(now, target);
+            ScheduledFuture<?> future = scheduler.schedule(
+                    () -> executeBatchPost(record.chatId(), record.content(), record.deleteAfterMinutes(),
+                            record.scheduledTime(), contentMode, record.id()),
+                    delaySec, TimeUnit.SECONDS);
+            chatFutures.computeIfAbsent(record.chatId(), id -> new CopyOnWriteArrayList<>()).add(future);
+            restored++;
+        }
+
+        System.out.println("[Scheduler] pending予約復元: restored=" + restored + " ignored=" + ignored);
+    }
+
+    private LocalDateTime parseTargetAt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(raw);
+        } catch (DateTimeParseException e) {
+            try {
+                return LocalDateTime.parse(raw, SQLITE_DATETIME_FORMAT);
+            } catch (DateTimeParseException ignored) {
+                return null;
+            }
+        }
+    }
+
+    private ConversationSession.BatchContentMode parseContentMode(String raw, String content) {
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return ConversationSession.BatchContentMode.valueOf(raw);
+            } catch (IllegalArgumentException ignored) {
+                // fall through
+            }
+        }
+        if (TemplatePostComposer.SCHEDULED_TEMPLATE_PLACEHOLDER.equals(content)) {
+            return ConversationSession.BatchContentMode.TEMPLATE;
+        }
+        return ConversationSession.BatchContentMode.MANUAL;
+    }
 
     public void schedule(long chatId, LocalTime time, String content, int deleteAfterMinutes) {
         LocalDateTime now = LocalDateTime.now();
@@ -89,7 +151,12 @@ public class TweetScheduler {
             contentMode = ConversationSession.BatchContentMode.MANUAL;
         }
 
-        int count = scheduledTimes.size();
+        LocalDateTime now = LocalDateTime.now();
+        List<BatchTarget> targets = resolveBatchTargets(scheduledTimes, now);
+        int count = targets.size();
+        if (count == 0) {
+            return "❌ 予約可能な時刻がありません。開始・終了時間を確認してください。";
+        }
 
         // 上限チェック
         int todayExisting = db.getTodayTotalScheduled(chatId);
@@ -100,21 +167,13 @@ public class TweetScheduler {
         }
 
         String scheduleId = UUID.randomUUID().toString();
-        LocalDateTime now = LocalDateTime.now();
         List<ScheduledFuture<?>> futures = new ArrayList<>();
         int scheduled = 0;
+        int skippedTooSoon = scheduledTimes.size() - targets.size();
 
-        LocalDateTime firstTarget = LocalDateTime.of(now.toLocalDate(), scheduledTimes.get(0));
-        if (!firstTarget.isAfter(now.plusSeconds(30))) firstTarget = firstTarget.plusDays(1);
-        LocalDate targetDate = firstTarget.toLocalDate();
-        LocalTime previousTime = null;
-
-        for (int i = 0; i < scheduledTimes.size(); i++) {
-            LocalTime scheduledTime = scheduledTimes.get(i);
-            if (i > 0 && previousTime != null && !scheduledTime.isAfter(previousTime)) {
-                targetDate = targetDate.plusDays(1);
-            }
-            LocalDateTime target = i == 0 ? firstTarget : LocalDateTime.of(targetDate, scheduledTime);
+        for (BatchTarget batchTarget : targets) {
+            LocalTime scheduledTime = batchTarget.scheduledTime();
+            LocalDateTime target = batchTarget.targetAt();
 
             long delaySec = ChronoUnit.SECONDS.between(now, target);
             String content = contentForSchedule(contentMode, contents);
@@ -122,20 +181,29 @@ public class TweetScheduler {
             final String slotKey = scheduledTime.toString();
             final ConversationSession.BatchContentMode finalContentMode = contentMode;
 
-            db.saveScheduledTweet(scheduleId, chatId, finalContent, slotKey);
+            long scheduledTweetId = db.saveScheduledTweet(scheduleId, chatId, finalContent, slotKey,
+                    target, finalContentMode, deleteAfterMinutes);
+            if (scheduledTweetId <= 0) {
+                System.err.println("[Scheduler] 予約DB保存に失敗したためスキップ: " + slotKey);
+                continue;
+            }
+            final long finalScheduledTweetId = scheduledTweetId;
 
             ScheduledFuture<?> future = scheduler.schedule(
-                    () -> executeBatchPost(chatId, finalContent, deleteAfterMinutes, slotKey, finalContentMode),
+                    () -> executeBatchPost(chatId, finalContent, deleteAfterMinutes, slotKey, finalContentMode, finalScheduledTweetId),
                     delaySec, TimeUnit.SECONDS);
             futures.add(future);
             scheduled++;
-            previousTime = scheduledTime;
         }
 
         // Futures を登録（既存と結合）
+        if (scheduled == 0) {
+            return "❌ 予約のDB保存に失敗しました。予約は登録されていません。";
+        }
+
         chatFutures.merge(chatId, futures, (old, neo) -> { old.addAll(neo); return old; });
 
-        String intervalText = intervalMinutes == 0 ? "15〜25分ランダム（登録時に確定）" : intervalMinutes + "分ごと";
+        String intervalText = intervalMinutes == 0 ? "5〜10分ランダム（登録時に確定）" : intervalMinutes + "分ごと";
         String contentText = contentMode == ConversationSession.BatchContentMode.TEMPLATE
                 ? "\n📝 /postと同じ自動組み立て"
                 : "";
@@ -143,8 +211,41 @@ public class TweetScheduler {
                 + "⏰ " + startTime + "〜" + endTime + "（" + intervalText + "）\n"
                 + "📊 " + scheduled + "件を予約しました\n"
                 + (deleteAfterMinutes > 0 ? "🗑 各投稿 " + deleteAfterMinutes + "分後に自動削除" : "🗑 削除しない")
-                + contentText);
+                + contentText
+                + (skippedTooSoon > 0 ? "\n⚠️ 現在時刻に近すぎる枠をスキップ: " + skippedTooSoon + "件" : ""));
         return null; // success
+    }
+
+    static List<BatchTarget> resolveBatchTargets(List<LocalTime> scheduledTimes, LocalDateTime now) {
+        if (scheduledTimes == null || scheduledTimes.isEmpty() || now == null) {
+            return List.of();
+        }
+
+        List<BatchTarget> todayTargets = buildTargetsOnDate(scheduledTimes, now.toLocalDate());
+        LocalDateTime threshold = now.plusSeconds(MIN_SCHEDULE_LEAD_SECONDS);
+        List<BatchTarget> futureTodayTargets = todayTargets.stream()
+                .filter(target -> target.targetAt().isAfter(threshold))
+                .toList();
+
+        if (!futureTodayTargets.isEmpty()) {
+            return futureTodayTargets;
+        }
+        return buildTargetsOnDate(scheduledTimes, now.toLocalDate().plusDays(1));
+    }
+
+    private static List<BatchTarget> buildTargetsOnDate(List<LocalTime> scheduledTimes, LocalDate baseDate) {
+        List<BatchTarget> targets = new ArrayList<>();
+        LocalDate targetDate = baseDate;
+        LocalTime previousTime = null;
+
+        for (LocalTime scheduledTime : scheduledTimes) {
+            if (previousTime != null && !scheduledTime.isAfter(previousTime)) {
+                targetDate = targetDate.plusDays(1);
+            }
+            targets.add(new BatchTarget(scheduledTime, LocalDateTime.of(targetDate, scheduledTime)));
+            previousTime = scheduledTime;
+        }
+        return targets;
     }
 
     private String contentForSchedule(ConversationSession.BatchContentMode contentMode, List<String> contents) {
@@ -184,8 +285,8 @@ public class TweetScheduler {
                 notifier.accept(chatId, "予約投稿を実行中...");
                 TwitterBot.TweetPostResult result = postWithReconnect(chatId, content);
                 String url = result.url();
-                db.saveTweet(url, content);
-                notifier.accept(chatId, "✅ 投稿しました!\n" + url + imageNoticeSuffix(result));
+                db.saveTweet(url, result.postedText());
+                notifier.accept(chatId, "✅ 投稿しました!\n" + url + postNoticeSuffix(result));
 
                 if (deleteAfterMinutes > 0) {
                     scheduler.schedule(() -> executeDelete(chatId, url, null),
@@ -202,15 +303,20 @@ public class TweetScheduler {
     /** 一括スケジュールの投稿実行 */
     private void executeBatchPost(long chatId, String scheduledContent, int deleteAfterMinutes,
                                   String slotKey, ConversationSession.BatchContentMode contentMode) {
+        executeBatchPost(chatId, scheduledContent, deleteAfterMinutes, slotKey, contentMode, -1L);
+    }
+
+    private void executeBatchPost(long chatId, String scheduledContent, int deleteAfterMinutes,
+                                  String slotKey, ConversationSession.BatchContentMode contentMode,
+                                  long scheduledTweetId) {
         seleniumExecutor.submit(() -> {
             try {
                 notifyPreviousScheduledImpressions(chatId);
 
+                String accountName = twitterBot.getUsername();
                 String content = scheduledContent;
-                String accountName = null;
                 TemplatePostComposer.Composed composed = null;
                 if (contentMode == ConversationSession.BatchContentMode.TEMPLATE) {
-                    accountName = twitterBot.getUsername();
                     composed = TemplatePostComposer.compose(db, accountName);
                     content = composed.content();
                     if (composed.greetingMissing()) {
@@ -220,14 +326,21 @@ public class TweetScheduler {
 
                 TwitterBot.TweetPostResult result = postWithReconnect(chatId, content);
                 String url = result.url();
-                db.saveTweet(url, content);
-                db.markScheduledPosted(chatId, slotKey, url);
+                db.saveTweet(url, result.postedText());
+                if (scheduledTweetId > 0) {
+                    db.markScheduledPosted(scheduledTweetId, url);
+                } else {
+                    db.markScheduledPosted(chatId, slotKey, url);
+                }
                 if (composed != null) {
                     db.advancePart2Rotation(accountName, composed.part2TemplateIndex());
+                    if (composed.greetingId() != null) {
+                        db.setLastGreetingId(accountName, composed.greetingId());
+                    }
                 }
                 String templateSuffix = composed != null ? "\n\n② 定型文: " + composed.part2TemplateIndex() + "番" : "";
                 notifier.accept(chatId, "✅ 予約投稿: " + slotKey + "\n" + url
-                        + templateSuffix + imageNoticeSuffix(result));
+                        + templateSuffix + postNoticeSuffix(result));
 
                 if (deleteAfterMinutes > 0) {
                     scheduler.schedule(() -> executeDelete(chatId, url, slotKey),
@@ -369,8 +482,12 @@ public class TweetScheduler {
         }
     }
 
-    private String imageNoticeSuffix(TwitterBot.TweetPostResult result) {
-        return result.hasImageNotice() ? "\n\n⚠️ " + result.imageNotice() : "";
+    private String postNoticeSuffix(TwitterBot.TweetPostResult result) {
+        StringBuilder sb = new StringBuilder();
+        if (result.hasTextNotice()) {
+            sb.append("\n\n⚠️ ").append(result.textNotice());
+        }
+        return sb.toString();
     }
 
     /**
